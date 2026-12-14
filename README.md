@@ -1,8 +1,14 @@
-# RailCord / VerdantCord（作り直し版）
+# RailCord（X風SNS版）
 
-鉄道ファン向け Discord 風コミュニティ Web アプリ。
-元の `src/VerdantCord.jsx` が消失したため、引き継ぎ仕様から
-Firebase（Google＋メールログイン、Firestore リアルタイム同期）込みで作り直した版です。
+鉄道ファン向けの X 風 SNS Web アプリ。
+黒基調ダークテーマ＋エメラルドのアクセントで、タイムライン・フォロー・
+いいね／リポスト・返信・通知・DM・ブックマークを
+Firebase（Google＋メールログイン、Firestore リアルタイム同期）で動かします。
+
+旧 Discord 風版（サーバー／チャンネル／フォーラムUI）は廃止しました。
+旧コレクション（servers / channels / messages 等）は読みませんが、削除もしていません。
+
+公開先: https://okaka-service.github.io/TrainCord/
 
 ## ファイル一覧
 
@@ -15,63 +21,65 @@ GitHub リポジトリ `Okaka-service/TrainCord` にそのまま置ける構成�
 | `index.html` | エントリー HTML（タイトル RailCord） |
 | `tailwind.config.js` / `postcss.config.js` | Tailwind CSS v3 の設定 |
 | `src/main.jsx` | React の起動、`index.css` の読み込み |
-| `src/index.css` | Tailwind directives とスクロールバー等の最小カスタム |
-| `src/firebase.js` | Firebase 初期化（firebaseConfig 直接書き込み）、Google／メアド用関数 |
-| `src/VerdantCord.jsx` | アプリ本体（認証・チャット・フォーラム・ボイス・サウンドボード） |
+| `src/index.css` | Tailwind directives と黒基調テーマ |
+| `src/firebase.js` | Firebase 初期化（firebaseConfig 直接書き込み）、Google／メアド用関数。アプリ内ブラウザ対策済み |
+| `src/VerdantCord.jsx` | アプリ本体（X風SNS全体） |
 | `README.md` | このファイル |
 
 既存の `.github/workflows/deploy.yml` はそのまま使えます
 （`npm install` → `npm run build`、lockファイルなし前提）。
 
+## 機能
+
+- 左ナビ（ホーム／検索／通知／メッセージ／ブックマーク／スペース／プロフィール）、
+  スマホでは下部ナビ＋投稿ボタン
+- ホーム「おすすめ／フォロー中」タブ、280文字投稿、画像添付・貼り付け（圧縮）、投票
+- 投稿カード: 公式バッジ、@ハンドル、相対時刻、#ハッシュタグ・@メンション・URLリンク化、
+  返信／リポスト／いいね／ブックマーク／共有、自分の投稿の削除
+- 投稿詳細と返信、フォロー／フォロワー、プロフィール編集（表示名・ハンドル・自己紹介）
+- 検索（投稿・ユーザー・ハッシュタグ）、トレンド、おすすめユーザー
+- 通知（いいね・リポスト・返信・フォロー・メンション、未読ドット、既読化）
+- DM（1対1、リアルタイム同期）
+- スペース: 鉄道サウンドボード（Web Audio API合成）と参加中ユーザー表示。
+  実際の音声通話ではありません
+
 ## GitHub への反映手順
 
-ローカルに Git は入れない方針なので、GitHub のブラウザ UI で行います。
-
 1. リポジトリ `Okaka-service/TrainCord` を開く
-2. 上のファイル一覧の各ファイルを「Add file → Create new file」
-   （既存ファイルは鉛筆アイコンで編集）で作り、中身を貼り付けてコミットする
-   - `src/` 配下のファイルは、ファイル名欄に `src/VerdantCord.jsx` のように
-     パスごと入力するとフォルダごと作れます
+2. 上のファイル一覧の各ファイルをブラウザUIで作成／編集してコミットする
+   （`src/` 配下はファイル名欄に `src/VerdantCord.jsx` のようにパスごと入力）
 3. 「Actions」タブでビルドが緑色のチェックになるのを確認する
-4. GitHub Pages の URL（`/TrainCord/`）を開く。古い表示の場合は
-   ブラウザの再読み込み（キャッシュクリア）をする
+4. GitHub Pages の URL（`/TrainCord/`）を開く。古い表示の場合は再読み込みする
 
-## 初回ログイン後に公式（official）権限を付ける手順
+## 公式（official）バッジについて
 
-公式告知 `/announce` は、`users/{uid}` の `role` が `"official"` の人だけが使えます。
-
-1. 公開ページで、おかか本人の Google またはメールアドレスで一度ログインする
-   （これで Firestore に `users` ドキュメントが自動作成されます）
-2. [Firebase コンソール](https://console.firebase.google.com/project/railcord/firestore) の
-   Firestore Database → `users` コレクションを開く
-3. 自分の表示名のドキュメントを選ぶ
-4. `role` フィールドの値を `member` から `official` に書き換えて保存する
-5. アプリを再読み込みすると、名前に「公式」バッジが付き、
-   `/announce 告知文` が使えるようになります
+`users/{uid}` の `role` が `"official"` のユーザーには公式バッジが付きます。
+付ける場合は、Firebase コンソールの Firestore Database → `users` →
+自分のドキュメントで `role` の値を `member` から `official` に書き換えて保存し、
+アプリを再読み込みしてください。既存の公式ユーザーはそのまま引き継がれます
+（アプリ側は不足フィールドだけを補い、`role` を上書きしません）。
 
 ## データ設計（Firestore）
 
-- `users/{uid}` … displayName / photoURL / role / lastSeen
-- `servers/{serverId}` … name / icon / ownerId（初期サーバーは固定ID `main`）
-- `channels/{channelId}` … serverId / name / type（text・forum・voice）/ topic
-  （初期チャンネルは固定ID。無ければ初回ログイン時に自動作成）
-- `messages/{messageId}` … 1件＝1ドキュメント。channelId / authorId /
-  text / type（text・announce・poll）/ imageDataUrl / reactions / pinned / poll
-- `forumTopics/{topicId}` / `forumComments/{commentId}` … フォーラム
-- `voicePresence/{channelId}_{uid}` … ボイス入室状態・ミュート状態
+- `users/{uid}` … displayName / handle / bio / photoURL / role /
+  followers[] / following[] / bookmarks[] / inSpace / lastSeen / createdAt
+- `posts/{postId}` … 1件＝1ドキュメント。authorId / text / imageDataUrl /
+  poll / replyToId / likes[] / reposts[] / replyCount / createdAt
+- `notifications/{id}` … toUid / fromUid / type / postId / text / read / createdAt
+- `dmConversations/{conversationId}` … participants（2人のuidをソートして結合したID）/ lastMessage
+- `dmMessages/{id}` … conversationId / participants / senderId / text / createdAt
 
 Firestore ルールは「ログイン済みのみ読み書き可」です。
+いいね／リポスト／フォロー／投票はトランザクションで更新します。
 
 ## 既知の制限
 
-- ボイスは擬似接続です。入室状態とミュート表示は共有されますが、
-  実際の音声通話（WebRTC）は未実装です。カメラ／画面共有は
-  自分のプレビュー表示のみで、他の人には送信されません。
-  サウンドボードの音も自分の端末でのみ再生されます。
-- 画像は縮小・圧縮して data URL としてメッセージに保存します
+- スペースは実際の音声通話（WebRTC）ではありません。参加中表示の共有と、
+  自分の端末だけでのサウンドボード再生です。
+- 画像は縮小・圧縮して data URL として投稿に保存します
   （Firestore 1ドキュメント 1MB 上限対策）。大きな画像はエラーになります。
-  将来 Firebase Storage へ分けるのが第2段階です。
-- メッセージ表示は直近300件までです。
-- ログイン済みなら誰でもサーバー／チャンネル作成やピン留めができます。
-  荒らし対策（ルールの細分化、権限チェック）は第2段階です。
-- 表示名・アイコンの変更は表示名のみ対応です（アイコンは Google のものを使用）。
+- タイムライン取得は直近300件までです。おすすめは新着順です
+  （本家Xのような推薦アルゴリズムはありません）。
+- アイコン・カバー画像の変更は未対応です（アイコンはGoogleのもの、カバーはグラデーション）。
+- ログイン済みなら誰でも投稿・フォロー等ができます。
+  荒らし対策（ルールの細分化）は第2段階です。

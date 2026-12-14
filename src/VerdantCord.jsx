@@ -1,26 +1,22 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
-  collection, doc, onSnapshot, query, where, setDoc, addDoc, updateDoc,
-  deleteDoc, getDoc, serverTimestamp, runTransaction,
+  collection, doc, onSnapshot, query, where, orderBy, limit,
+  setDoc, addDoc, updateDoc, deleteDoc, getDoc, getDocs,
+  serverTimestamp, runTransaction, arrayUnion, arrayRemove, increment, writeBatch,
 } from "firebase/firestore";
 import { updateProfile } from "firebase/auth";
 import {
-  Hash, MessageSquare, Volume2, Plus, Search, Pin, ImagePlus, BarChart3,
-  Send, LogOut, Menu, Users, X, Mic, MicOff, Headphones, Video, MonitorUp,
-  Megaphone, TrainFront, Bell, Check,
+  Home, Search, Bell, Mail, Bookmark, User, AudioLines, LogOut, TrainFront,
+  ImagePlus, BarChart3, X, Heart, Repeat2, MessageCircle, Share, BadgeCheck,
+  ArrowLeft, MoreHorizontal, Trash2, Send, Check, CalendarDays, Feather,
 } from "lucide-react";
 import {
   db, auth, loginWithGoogle, registerWithEmail, loginWithEmail, logout, watchAuth,
 } from "./firebase.js";
 
-const REACTIONS = ["👍", "❤️", "🚃", "🎉", "👀"];
-const DEFAULT_SERVER = { id: "main", name: "RailCord", icon: "🚃" };
-const DEFAULT_CHANNELS = [
-  { id: "main-general", serverId: "main", name: "雑談", type: "text", topic: "鉄道の雑談はこちら" },
-  { id: "main-photo", serverId: "main", name: "鉄道写真", type: "text", topic: "撮り鉄写真をどうぞ" },
-  { id: "main-forum", serverId: "main", name: "フォーラム", type: "forum", topic: "テーマごとに語ろう" },
-  { id: "main-voice", serverId: "main", name: "ボイス", type: "voice", topic: "擬似ボイス＋サウンドボード" },
-];
+// RailCord — 鉄道ファンのX風SNS
+// データ: users / posts / notifications / dmConversations / dmMessages
+// 旧Discord用コレクション（servers/channels/messages等）は読まない・消さない。
 
 function tsMillis(v) {
   if (!v) return 0;
@@ -29,10 +25,23 @@ function tsMillis(v) {
   if (v.seconds) return v.seconds * 1000;
   return 0;
 }
-function fmtTime(m) {
-  const ms = tsMillis(m.createdAt) || m.clientCreatedAt || 0;
+function relTime(item) {
+  const ms = tsMillis(item?.createdAt) || item?.clientCreatedAt || 0;
   if (!ms) return "";
-  return new Date(ms).toLocaleString("ja-JP", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  const diff = Date.now() - ms;
+  const min = Math.floor(diff / 60000);
+  if (min < 1) return "いま";
+  if (min < 60) return `${min}分前`;
+  const h = Math.floor(min / 60);
+  if (h < 24) return `${h}時間前`;
+  const d = Math.floor(h / 24);
+  if (d < 7) return `${d}日前`;
+  return new Date(ms).toLocaleDateString("ja-JP", { month: "numeric", day: "numeric" });
+}
+function fmtDate(v) {
+  const ms = tsMillis(v);
+  if (!ms) return "";
+  return new Date(ms).toLocaleDateString("ja-JP", { year: "numeric", month: "long" });
 }
 function authErrorJa(e) {
   const c = e?.code || "";
@@ -57,58 +66,32 @@ function authErrorJa(e) {
   }
   return map[c] || `エラーが発生しました（${c || e?.message || "不明"}）。もう一度お試しください。`;
 }
-function Avatar({ name, photo, size = "w-9 h-9" }) {
-  if (photo) return <img src={photo} alt="" className={`${size} rounded-full object-cover shrink-0`} />;
-  return (
-    <div className={`${size} rounded-full bg-emerald-700 flex items-center justify-center font-bold shrink-0`}>
-      {(name || "?").slice(0, 1)}
-    </div>
-  );
+function sanitizeHandle(raw) {
+  const s = String(raw || "").toLowerCase().replace(/[^a-z0-9_]/g, "_").replace(/_+/g, "_").replace(/^_+|_+$/g, "").slice(0, 15);
+  return s || "railfan";
 }
-
-// ---- テキスト装飾: **太字** / ||スポイラー|| ----
-function Spoiler({ children }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <span
-      onClick={() => setOpen(true)}
-      title={open ? "" : "クリックで表示"}
-      className={open ? "bg-emerald-900 rounded px-1" : "bg-emerald-950 text-transparent rounded px-1 cursor-pointer select-none"}
-    >{children}</span>
-  );
-}
-function renderInline(text, keyPrefix) {
-  const parts = [];
-  const re = /(\*\*[^*]+\*\*|\|\|[^|]+\|\|)/g;
-  let last = 0, m, i = 0;
-  while ((m = re.exec(text)) !== null) {
-    if (m.index > last) parts.push(text.slice(last, m.index));
-    const tok = m[0];
-    if (tok.startsWith("**")) parts.push(<strong key={`${keyPrefix}-${i++}`}>{tok.slice(2, -2)}</strong>);
-    else parts.push(<Spoiler key={`${keyPrefix}-${i++}`}>{tok.slice(2, -2)}</Spoiler>);
-    last = m.index + tok.length;
+async function uniqueHandle(base, uid) {
+  let candidate = sanitizeHandle(base);
+  for (let i = 0; i < 8; i++) {
+    const snap = await getDocs(query(collection(db, "users"), where("handle", "==", candidate)));
+    const taken = snap.docs.some((d) => d.id !== uid);
+    if (!taken) return candidate;
+    candidate = `${sanitizeHandle(base).slice(0, 10)}_${Math.random().toString(36).slice(2, 6)}`;
   }
-  if (last < text.length) parts.push(text.slice(last));
-  return parts;
+  return `${candidate}_${uid.slice(0, 4).toLowerCase()}`;
 }
-function FormattedText({ text }) {
-  if (!text) return null;
-  const blocks = String(text).split(/```/);
+function Avatar({ user, size = "w-10 h-10", text = "text-base" }) {
+  const name = user?.displayName || "?";
+  if (user?.photoURL) return <img src={user.photoURL} alt="" className={`${size} rounded-full object-cover shrink-0 bg-zinc-800`} />;
   return (
-    <div className="whitespace-pre-wrap break-words leading-relaxed">
-      {blocks.map((block, bi) => {
-        if (bi % 2 === 1) {
-          return <pre key={bi} className="bg-black/50 border border-emerald-900 rounded-lg p-3 my-1 overflow-x-auto text-sm">{block.replace(/^\n/, "")}</pre>;
-        }
-        return block.split("\n").map((line, li) => {
-          if (line.startsWith("> ")) {
-            return <div key={`${bi}-${li}`} className="border-l-4 border-emerald-600 pl-3 text-emerald-200/80 my-0.5">{renderInline(line.slice(2), `${bi}-${li}`)}</div>;
-          }
-          return <div key={`${bi}-${li}`}>{line ? renderInline(line, `${bi}-${li}`) : "\u00a0"}</div>;
-        });
-      })}
+    <div className={`${size} ${text} rounded-full bg-emerald-700 flex items-center justify-center font-bold shrink-0 text-white`}>
+      {name.slice(0, 1)}
     </div>
   );
+}
+function OfficialBadge({ user }) {
+  if (user?.role !== "official") return null;
+  return <BadgeCheck className="w-[18px] h-[18px] text-emerald-400 fill-emerald-400/20 shrink-0" aria-label="公式" />;
 }
 
 // ---- 画像を縮小・圧縮して data URL にする ----
@@ -153,15 +136,15 @@ function tone(freq, start, dur, type = "sine", gain = 0.15) {
   o.start(start); o.stop(start + dur + 0.05);
 }
 const SOUNDS = [
-  { id: "melody", label: "発車メロディ風", play() {
+  { id: "melody", label: "発車メロディ風", emoji: "🎵", play() {
       const t = ac().currentTime + 0.05;
       [659.25, 783.99, 880, 783.99, 659.25, 587.33, 659.25].forEach((f, i) => tone(f, t + i * 0.28, 0.32, "triangle", 0.18));
   } },
-  { id: "typhon", label: "タイフォン", play() {
+  { id: "typhon", label: "タイフォン", emoji: "📯", play() {
       const t = ac().currentTime + 0.05;
       tone(370, t, 0.9, "sawtooth", 0.06); tone(466.16, t, 0.9, "sawtooth", 0.06);
   } },
-  { id: "joint", label: "ジョイント音", play() {
+  { id: "joint", label: "ジョイント音", emoji: "🛤️", play() {
       const ctx = ac(); const t = ctx.currentTime + 0.05;
       [0, 0.16, 0.85, 1.01].forEach((off) => {
         const len = ctx.sampleRate * 0.06;
@@ -174,24 +157,23 @@ const SOUNDS = [
         src.connect(f).connect(g).connect(ctx.destination); src.start(t + off);
       });
   } },
-  { id: "chime", label: "車内チャイム", play() {
+  { id: "chime", label: "車内チャイム", emoji: "🔔", play() {
       const t = ac().currentTime + 0.05;
       tone(880, t, 0.5, "sine", 0.16); tone(659.25, t + 0.35, 0.7, "sine", 0.16);
   } },
-  { id: "crossing", label: "踏切警報音", play() {
+  { id: "crossing", label: "踏切警報音", emoji: "🚧", play() {
       const t = ac().currentTime + 0.05;
       for (let i = 0; i < 6; i++) tone(i % 2 ? 784 : 1046.5, t + i * 0.32, 0.26, "square", 0.045);
   } },
 ];
 
 function LoginScreen() {
-  const [mode, setMode] = useState("login"); // login | register
+  const [mode, setMode] = useState("login");
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-
   async function run(fn) {
     setError(""); setBusy(true);
     try { await fn(); } catch (e) { setError(authErrorJa(e)); } finally { setBusy(false); }
@@ -203,8 +185,10 @@ function LoginScreen() {
       await run(async () => {
         const cred = await registerWithEmail(email.trim(), password);
         await updateProfile(cred.user, { displayName: name.trim() });
+        const handle = await uniqueHandle(email.trim().split("@")[0], cred.user.uid);
         await setDoc(doc(db, "users", cred.user.uid), {
-          displayName: name.trim(), photoURL: "", role: "member",
+          displayName: name.trim(), handle, bio: "", photoURL: "", role: "member",
+          followers: [], following: [], bookmarks: [],
           lastSeen: serverTimestamp(), createdAt: serverTimestamp(),
         }, { merge: true });
       });
@@ -212,425 +196,348 @@ function LoginScreen() {
       await run(() => loginWithEmail(email.trim(), password));
     }
   }
-  const inputCls = "w-full rounded-lg bg-emerald-950 border border-emerald-800 px-3 py-2.5 outline-none focus:border-emerald-400 placeholder:text-emerald-200/40";
+  const inputCls = "w-full rounded-md bg-black border border-zinc-700 px-3 py-3.5 outline-none focus:border-emerald-400 placeholder:text-zinc-500 text-[15px]";
   return (
-    <div className="min-h-full flex items-center justify-center p-4 bg-gradient-to-br from-emerald-950 via-[#04100c] to-teal-950">
-      <div className="w-full max-w-sm bg-[#07231a] border border-emerald-800 rounded-2xl p-6 shadow-2xl">
-        <div className="flex items-center gap-3 mb-1">
-          <div className="w-11 h-11 rounded-xl bg-emerald-600 flex items-center justify-center"><TrainFront className="w-6 h-6" /></div>
-          <div>
-            <h1 className="text-2xl font-bold leading-none">RailCord</h1>
-            <p className="text-emerald-200/70 text-sm mt-1">鉄道ファンのコミュニティ</p>
-          </div>
+    <div className="min-h-full bg-black text-white flex flex-col lg:flex-row">
+      <div className="flex-1 flex items-center justify-center py-10 lg:py-0">
+        <div className="flex flex-col items-center gap-3">
+          <TrainFront className="w-24 h-24 lg:w-72 lg:h-72 text-emerald-400" strokeWidth={1.2} />
+          <p className="text-zinc-400 text-sm">鉄道ファンのためのSNS</p>
         </div>
-        <button disabled={busy} onClick={() => run(loginWithGoogle)}
-          className="mt-5 w-full bg-white text-gray-800 font-semibold rounded-lg py-2.5 hover:bg-emerald-50 disabled:opacity-50">
-          Googleでログイン
-        </button>
-        <div className="flex items-center gap-3 my-4 text-emerald-200/50 text-xs">
-          <div className="flex-1 h-px bg-emerald-800" />またはメールアドレス<div className="flex-1 h-px bg-emerald-800" />
-        </div>
-        <form onSubmit={submit} className="space-y-3">
-          {mode === "register" && (
-            <input className={inputCls} placeholder="表示名（例: おかか）" value={name} onChange={(e) => setName(e.target.value)} />
-          )}
-          <input className={inputCls} type="email" placeholder="メールアドレス" value={email} onChange={(e) => setEmail(e.target.value)} required />
-          <input className={inputCls} type="password" placeholder="パスワード（6文字以上）" value={password} onChange={(e) => setPassword(e.target.value)} required />
-          {error && <p className="text-red-300 bg-red-950/60 border border-red-800 rounded-lg px-3 py-2 text-sm">{error}</p>}
-          <button disabled={busy} className="w-full bg-emerald-600 hover:bg-emerald-500 font-semibold rounded-lg py-2.5 disabled:opacity-50">
-            {busy ? "処理中…" : mode === "register" ? "登録する" : "ログイン"}
+      </div>
+      <div className="flex-1 flex items-center justify-center px-6 pb-12 lg:pb-0">
+        <div className="w-full max-w-[400px]">
+          <h1 className="text-4xl lg:text-6xl font-extrabold tracking-tight">すべての鉄道が、ここに。</h1>
+          <p className="text-2xl font-bold mt-8 mb-5">今すぐ参加しよう。</p>
+          <button disabled={busy} onClick={() => run(loginWithGoogle)}
+            className="w-full bg-white text-black font-bold rounded-full py-2.5 hover:bg-zinc-200 disabled:opacity-50">
+            Googleで登録 / ログイン
           </button>
-        </form>
-        <button className="mt-4 text-sm text-emerald-300 hover:underline"
-          onClick={() => { setMode(mode === "login" ? "register" : "login"); setError(""); }}>
-          {mode === "login" ? "アカウントがない人はこちら（新規登録）" : "既にアカウントがある人はこちら（ログイン）"}
-        </button>
-      </div>
-    </div>
-  );
-}
-
-function Modal({ title, onClose, children }) {
-  return (
-    <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4" onClick={onClose}>
-      <div className="w-full max-w-md bg-[#07231a] border border-emerald-800 rounded-2xl p-5 max-h-[90vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
-        <div className="flex items-center justify-between mb-4">
-          <h2 className="font-bold text-lg">{title}</h2>
-          <button onClick={onClose} aria-label="閉じる" className="text-emerald-200/70 hover:text-white"><X className="w-5 h-5" /></button>
-        </div>
-        {children}
-      </div>
-    </div>
-  );
-}
-const inputCls = "w-full rounded-lg bg-emerald-950 border border-emerald-800 px-3 py-2.5 outline-none focus:border-emerald-400 placeholder:text-emerald-200/40";
-const btnCls = "bg-emerald-600 hover:bg-emerald-500 font-semibold rounded-lg px-4 py-2 disabled:opacity-50";
-
-function PollView({ message, user, onVote }) {
-  const poll = message.poll;
-  if (!poll) return null;
-  const total = poll.options.reduce((s, o) => s + (o.votes?.length || 0), 0);
-  return (
-    <div className="mt-2 bg-emerald-950/70 border border-emerald-800 rounded-xl p-3 max-w-md">
-      <p className="font-bold flex items-center gap-2"><BarChart3 className="w-4 h-4" />{poll.question}</p>
-      <div className="mt-2 space-y-2">
-        {poll.options.map((o, i) => {
-          const n = o.votes?.length || 0;
-          const pct = total ? Math.round((n / total) * 100) : 0;
-          const mine = o.votes?.includes(user.uid);
-          return (
-            <button key={i} onClick={() => onVote(message, i)}
-              className={`relative w-full text-left rounded-lg border px-3 py-2 overflow-hidden ${mine ? "border-emerald-300" : "border-emerald-800 hover:border-emerald-500"}`}>
-              <span className="absolute inset-y-0 left-0 bg-emerald-700/40" style={{ width: `${pct}%` }} />
-              <span className="relative flex justify-between gap-2">
-                <span>{mine ? "✓ " : ""}{o.text}</span><span className="text-emerald-200/80 text-sm">{n}票・{pct}%</span>
-              </span>
+          <div className="flex items-center gap-3 my-4 text-zinc-500 text-sm">
+            <div className="flex-1 h-px bg-zinc-800" />または<div className="flex-1 h-px bg-zinc-800" />
+          </div>
+          <form onSubmit={submit} className="space-y-3">
+            {mode === "register" && (
+              <input className={inputCls} placeholder="表示名（例: おかか）" value={name} onChange={(e) => setName(e.target.value)} />
+            )}
+            <input className={inputCls} type="email" placeholder="メールアドレス" value={email} onChange={(e) => setEmail(e.target.value)} required />
+            <input className={inputCls} type="password" placeholder="パスワード（6文字以上）" value={password} onChange={(e) => setPassword(e.target.value)} required />
+            {error && <p className="text-red-300 bg-red-950/60 border border-red-900 rounded-lg px-3 py-2 text-sm">{error}</p>}
+            <button disabled={busy} className="w-full bg-emerald-500 hover:bg-emerald-400 text-white font-bold rounded-full py-2.5 disabled:opacity-50">
+              {busy ? "処理中…" : mode === "register" ? "アカウントを作成" : "ログイン"}
             </button>
-          );
-        })}
+          </form>
+          <p className="mt-8 font-bold">アカウントをお持ちの場合</p>
+          <button className="mt-3 w-full border border-zinc-700 text-emerald-400 font-bold rounded-full py-2.5 hover:bg-emerald-500/10"
+            onClick={() => { setMode(mode === "login" ? "register" : "login"); setError(""); }}>
+            {mode === "login" ? "アカウントを作成" : "ログイン"}
+          </button>
+        </div>
       </div>
-      <p className="text-xs text-emerald-200/60 mt-2">合計 {total}票（1人1票・変更可）</p>
     </div>
   );
 }
 
-function MessageItem({ message, user, usersById, onTogglePin, onReact, onVote }) {
-  const author = usersById[message.authorId];
-  const name = author?.displayName || message.authorName || "不明なユーザー";
-  const photo = author?.photoURL || message.authorPhoto || "";
-  const isAnnounce = message.type === "announce";
+function RichText({ text, onHashtag, onMention }) {
+  if (!text) return null;
+  const parts = [];
+  const re = /(https?:\/\/[^\s]+|#[^\s#@]+|@[A-Za-z0-9_]+)/g;
+  let last = 0, m, i = 0;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) parts.push(text.slice(last, m.index));
+    const tok = m[0];
+    if (tok.startsWith("http")) {
+      parts.push(<a key={i++} href={tok} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}
+        className="text-emerald-400 hover:underline break-all">{tok}</a>);
+    } else if (tok.startsWith("#")) {
+      parts.push(<button key={i++} onClick={(e) => { e.stopPropagation(); onHashtag?.(tok); }}
+        className="text-emerald-400 hover:underline">{tok}</button>);
+    } else {
+      parts.push(<button key={i++} onClick={(e) => { e.stopPropagation(); onMention?.(tok.slice(1)); }}
+        className="text-emerald-400 hover:underline">{tok}</button>);
+    }
+    last = m.index + tok.length;
+  }
+  if (last < text.length) parts.push(text.slice(last));
+  return <div className="whitespace-pre-wrap break-words leading-normal text-[15px]">{parts}</div>;
+}
+
+function Composer({ me, profile, placeholder = "いまどうしてる？", replyToId = null, autoFocus = false, onPosted, compact = false }) {
+  const [text, setText] = useState("");
+  const [image, setImage] = useState("");
+  const [pollOn, setPollOn] = useState(false);
+  const [pollOptions, setPollOptions] = useState(["", ""]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const fileRef = useRef(null);
+  const remaining = 280 - text.length;
+  const canPost = !busy && remaining >= 0 && (text.trim() || image) &&
+    (!pollOn || pollOptions.filter((o) => o.trim()).length >= 2);
+
+  async function pickImage(file) {
+    if (!file) return;
+    setError("");
+    try { setImage(await compressImage(file)); } catch (e) { setError(e.message); }
+  }
+  async function post() {
+    if (!canPost) return;
+    setBusy(true); setError("");
+    try {
+      const poll = pollOn ? {
+        options: pollOptions.map((o) => o.trim()).filter(Boolean).map((label) => ({ label, votes: [] })),
+      } : null;
+      const ref = await addDoc(collection(db, "posts"), {
+        authorId: me.uid, text: text.trim(), imageDataUrl: image || "",
+        poll, replyToId: replyToId || null,
+        likes: [], reposts: [], replyCount: 0,
+        createdAt: serverTimestamp(), clientCreatedAt: Date.now(),
+      });
+      if (replyToId) {
+        await updateDoc(doc(db, "posts", replyToId), { replyCount: increment(1) }).catch(() => {});
+      }
+      // メンション通知は投稿後にベストエフォートで送る
+      const handles = [...new Set([...text.matchAll(/@([A-Za-z0-9_]+)/g)].map((x) => x[1].toLowerCase()))];
+      for (const h of handles) {
+        try {
+          const snap = await getDocs(query(collection(db, "users"), where("handle", "==", h)));
+          for (const d of snap.docs) {
+            if (d.id === me.uid) continue;
+            await addDoc(collection(db, "notifications"), {
+              toUid: d.id, fromUid: me.uid, type: "mention", postId: ref.id,
+              text: text.trim().slice(0, 80), read: false,
+              createdAt: serverTimestamp(), clientCreatedAt: Date.now(),
+            });
+          }
+        } catch { /* 通知失敗で投稿を失敗扱いにしない */ }
+      }
+      setText(""); setImage(""); setPollOn(false); setPollOptions(["", ""]);
+      onPosted?.(ref.id);
+    } catch (e) {
+      setError(`投稿に失敗しました: ${e.message}`);
+    } finally { setBusy(false); }
+  }
   return (
-    <div className={`group flex gap-3 px-4 py-2 hover:bg-white/[0.03] ${isAnnounce ? "bg-amber-400/10 border-l-4 border-amber-400" : ""}`}>
-      <Avatar name={name} photo={photo} />
-      <div className="min-w-0 flex-1">
-        <div className="flex items-baseline gap-2 flex-wrap">
-          <span className="font-semibold">{name}</span>
-          {author?.role === "official" && (
-            <span className="text-[11px] bg-amber-400 text-amber-950 font-bold rounded px-1.5 py-0.5">公式</span>
+    <div className={compact ? "" : "px-4 pt-4 pb-3 border-b border-zinc-800"}>
+      <div className="flex gap-3">
+        <Avatar user={profile} />
+        <div className="flex-1 min-w-0">
+          <textarea value={text} onChange={(e) => setText(e.target.value)} rows={compact ? 2 : 3}
+            autoFocus={autoFocus} placeholder={placeholder}
+            onPaste={(e) => { const f = [...(e.clipboardData?.files || [])][0]; if (f) pickImage(f); }}
+            className="w-full bg-transparent outline-none resize-none text-xl placeholder:text-zinc-500 pt-1.5" />
+          {image && (
+            <div className="relative mt-2">
+              <img src={image} alt="" className="rounded-2xl border border-zinc-800 max-h-80 w-full object-cover" />
+              <button onClick={() => setImage("")} aria-label="画像を外す"
+                className="absolute top-2 right-2 bg-black/70 rounded-full p-1.5 hover:bg-black"><X className="w-4 h-4" /></button>
+            </div>
           )}
-          {isAnnounce && <span className="text-amber-300 text-xs font-bold flex items-center gap-1"><Megaphone className="w-3.5 h-3.5" />公式告知</span>}
-          <span className="text-xs text-emerald-200/50">{fmtTime(message)}</span>
-          {message.pinned && <span className="text-xs text-emerald-300 flex items-center gap-0.5"><Pin className="w-3 h-3" />ピン留め</span>}
-        </div>
-        <FormattedText text={message.text} />
-        {message.imageDataUrl && (
-          <img src={message.imageDataUrl} alt="添付画像" className="mt-2 max-w-sm w-full rounded-xl border border-emerald-900" />
-        )}
-        <PollView message={message} user={user} onVote={onVote} />
-        <div className="flex items-center gap-1.5 mt-1.5 flex-wrap">
-          {REACTIONS.map((emoji) => {
-            const list = message.reactions?.[emoji] || [];
-            if (!list.length) return null;
-            return (
-              <button key={emoji} onClick={() => onReact(message, emoji)}
-                className={`text-sm rounded-full px-2 py-0.5 border ${list.includes(user.uid) ? "bg-emerald-700 border-emerald-300" : "bg-emerald-950 border-emerald-800 hover:border-emerald-500"}`}>
-                {emoji} {list.length}
-              </button>
-            );
-          })}
-          <span className="hidden group-hover:inline-flex items-center gap-1">
-            {REACTIONS.map((emoji) => (
-              <button key={emoji} title={`${emoji}でリアクション`} onClick={() => onReact(message, emoji)}
-                className="text-sm rounded-full w-7 h-7 bg-emerald-950 border border-emerald-800 hover:border-emerald-400">{emoji}</button>
-            ))}
-            <button title={message.pinned ? "ピン留めを外す" : "ピン留めする"} onClick={() => onTogglePin(message)}
-              className="rounded-full w-7 h-7 bg-emerald-950 border border-emerald-800 hover:border-emerald-400 flex items-center justify-center">
-              <Pin className="w-3.5 h-3.5" />
-            </button>
-          </span>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function ForumView({ channel, user, profile, setError }) {
-  const [topics, setTopics] = useState([]);
-  const [tag, setTag] = useState("すべて");
-  const [selected, setSelected] = useState(null);
-  const [comments, setComments] = useState([]);
-  const [form, setForm] = useState({ title: "", body: "", tags: "" });
-  const [commentText, setCommentText] = useState("");
-  const [showForm, setShowForm] = useState(false);
-
-  useEffect(() => {
-    const q = query(collection(db, "forumTopics"), where("channelId", "==", channel.id));
-    return onSnapshot(q, (snap) => {
-      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-      list.sort((a, b) => (b.clientCreatedAt || 0) - (a.clientCreatedAt || 0));
-      setTopics(list);
-    }, (e) => setError(`フォーラムの読み込みに失敗しました: ${e.message}`));
-  }, [channel.id, setError]);
-
-  useEffect(() => {
-    if (!selected) { setComments([]); return; }
-    const q = query(collection(db, "forumComments"), where("topicId", "==", selected.id));
-    return onSnapshot(q, (snap) => {
-      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-      list.sort((a, b) => (a.clientCreatedAt || 0) - (b.clientCreatedAt || 0));
-      setComments(list);
-    }, (e) => setError(`コメントの読み込みに失敗しました: ${e.message}`));
-  }, [selected, setError]);
-
-  const tags = useMemo(() => ["すべて", ...new Set(topics.flatMap((t) => t.tags || []))], [topics]);
-  const shown = tag === "すべて" ? topics : topics.filter((t) => (t.tags || []).includes(tag));
-
-  async function createTopic(e) {
-    e.preventDefault();
-    if (!form.title.trim() || !form.body.trim()) { setError("タイトルと本文を入力してください。"); return; }
-    try {
-      await addDoc(collection(db, "forumTopics"), {
-        channelId: channel.id, title: form.title.trim(), body: form.body.trim(),
-        tags: form.tags.split(/[,、\s]+/).map((s) => s.trim()).filter(Boolean),
-        authorId: user.uid, authorName: profile?.displayName || user.displayName || "名無し",
-        authorPhoto: profile?.photoURL || user.photoURL || "",
-        createdAt: serverTimestamp(), clientCreatedAt: Date.now(),
-      });
-      setForm({ title: "", body: "", tags: "" }); setShowForm(false);
-    } catch (err) { setError(`トピック作成に失敗しました: ${err.message}`); }
-  }
-  async function addComment(e) {
-    e.preventDefault();
-    if (!commentText.trim() || !selected) return;
-    try {
-      await addDoc(collection(db, "forumComments"), {
-        topicId: selected.id, channelId: channel.id, text: commentText.trim(),
-        authorId: user.uid, authorName: profile?.displayName || user.displayName || "名無し",
-        authorPhoto: profile?.photoURL || user.photoURL || "",
-        createdAt: serverTimestamp(), clientCreatedAt: Date.now(),
-      });
-      setCommentText("");
-    } catch (err) { setError(`コメント投稿に失敗しました: ${err.message}`); }
-  }
-
-  if (selected) {
-    const topic = topics.find((t) => t.id === selected.id) || selected;
-    return (
-      <div className="flex-1 overflow-y-auto p-4">
-        <button className="text-emerald-300 hover:underline text-sm" onClick={() => setSelected(null)}>← トピック一覧に戻る</button>
-        <h2 className="text-xl font-bold mt-3">{topic.title}</h2>
-        <p className="text-sm text-emerald-200/60 mt-1">{topic.authorName}・{fmtTime(topic)}</p>
-        <div className="flex gap-1.5 mt-2 flex-wrap">
-          {(topic.tags || []).map((t) => <span key={t} className="text-xs bg-emerald-800 rounded-full px-2 py-0.5">#{t}</span>)}
-        </div>
-        <div className="mt-3 bg-emerald-950/60 border border-emerald-900 rounded-xl p-4"><FormattedText text={topic.body} /></div>
-        <h3 className="font-bold mt-6 mb-2">コメント（{comments.length}）</h3>
-        <div className="space-y-3">
-          {comments.map((c) => (
-            <div key={c.id} className="flex gap-3">
-              <Avatar name={c.authorName} photo={c.authorPhoto} size="w-8 h-8" />
-              <div className="min-w-0">
-                <p className="text-sm"><span className="font-semibold">{c.authorName}</span> <span className="text-emerald-200/50 text-xs">{fmtTime(c)}</span></p>
-                <FormattedText text={c.text} />
+          {pollOn && (
+            <div className="mt-2 border border-zinc-700 rounded-2xl p-3 space-y-2">
+              {pollOptions.map((o, i) => (
+                <input key={i} value={o} placeholder={`選択肢${i + 1}`}
+                  onChange={(e) => setPollOptions(pollOptions.map((x, j) => (j === i ? e.target.value : x)))}
+                  className="w-full bg-black border border-zinc-700 rounded-md px-3 py-2.5 outline-none focus:border-emerald-400" />
+              ))}
+              <div className="flex gap-4 text-sm">
+                {pollOptions.length < 4 && (
+                  <button className="text-emerald-400 hover:underline" onClick={() => setPollOptions([...pollOptions, ""])}>選択肢を追加</button>
+                )}
+                <button className="text-red-400 hover:underline" onClick={() => setPollOn(false)}>投票を削除</button>
               </div>
             </div>
-          ))}
-          {!comments.length && <p className="text-emerald-200/60 text-sm">まだコメントはありません。最初の返信をどうぞ。</p>}
-        </div>
-        <form onSubmit={addComment} className="flex gap-2 mt-4">
-          <input className={inputCls} placeholder="コメントを書く" value={commentText} onChange={(e) => setCommentText(e.target.value)} />
-          <button className={`${btnCls} shrink-0 flex items-center gap-1`}><Send className="w-4 h-4" />返信</button>
-        </form>
-      </div>
-    );
-  }
-  return (
-    <div className="flex-1 overflow-y-auto p-4">
-      <div className="flex items-center justify-between gap-2 flex-wrap">
-        <div className="flex gap-1.5 flex-wrap">
-          {tags.map((t) => (
-            <button key={t} onClick={() => setTag(t)}
-              className={`text-sm rounded-full px-3 py-1 border ${tag === t ? "bg-emerald-600 border-emerald-300" : "border-emerald-800 hover:border-emerald-500"}`}>{t}</button>
-          ))}
-        </div>
-        <button className={`${btnCls} flex items-center gap-1`} onClick={() => setShowForm(true)}><Plus className="w-4 h-4" />新規トピック</button>
-      </div>
-      <div className="grid gap-3 mt-4 sm:grid-cols-2">
-        {shown.map((t) => (
-          <button key={t.id} onClick={() => setSelected(t)} className="text-left bg-emerald-950/60 border border-emerald-900 hover:border-emerald-500 rounded-xl p-4">
-            <p className="font-bold">{t.title}</p>
-            <p className="text-sm text-emerald-200/70 line-clamp-2 mt-1">{t.body}</p>
-            <p className="text-xs text-emerald-200/50 mt-2">{t.authorName}・{fmtTime(t)}</p>
-            <div className="flex gap-1.5 mt-2 flex-wrap">
-              {(t.tags || []).map((x) => <span key={x} className="text-xs bg-emerald-800 rounded-full px-2 py-0.5">#{x}</span>)}
-            </div>
-          </button>
-        ))}
-      </div>
-      {!shown.length && <p className="text-emerald-200/60 mt-6">トピックはまだありません。「新規トピック」から作ってみましょう。</p>}
-      {showForm && (
-        <Modal title="新規トピック" onClose={() => setShowForm(false)}>
-          <form onSubmit={createTopic} className="space-y-3">
-            <input className={inputCls} placeholder="タイトル" value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} />
-            <textarea className={inputCls} rows={5} placeholder="本文" value={form.body} onChange={(e) => setForm({ ...form, body: e.target.value })} />
-            <input className={inputCls} placeholder="タグ（カンマ区切り。例: 車両, 撮影地）" value={form.tags} onChange={(e) => setForm({ ...form, tags: e.target.value })} />
-            <button className={`${btnCls} w-full`}>作成する</button>
-          </form>
-        </Modal>
-      )}
-    </div>
-  );
-}
-
-function VoiceView({ channel, user, profile, presence, setError }) {
-  const [muted, setMuted] = useState(false);
-  const [deafened, setDeafened] = useState(false);
-  const [streamKind, setStreamKind] = useState("");
-  const videoRef = useRef(null);
-  const streamRef = useRef(null);
-  const here = presence.filter((p) => p.channelId === channel.id
-    && Date.now() - (p.clientLastSeen || p.clientJoinedAt || 0) < 3 * 60 * 1000);
-  const joined = here.some((p) => p.uid === user.uid);
-  const myDocId = `${channel.id}_${user.uid}`;
-
-  // プレビュー用 video 要素が差し替わっても stream を付け直す
-  useEffect(() => {
-    if (streamKind && videoRef.current && streamRef.current) {
-      videoRef.current.srcObject = streamRef.current;
-      videoRef.current.play().catch(() => {});
-    }
-  }, [streamKind]);
-  // 入室中は生存確認を更新する（タブを閉じた人の表示が残らないように）
-  useEffect(() => {
-    if (!joined) return;
-    const timer = setInterval(() => {
-      updateDoc(doc(db, "voicePresence", myDocId), { clientLastSeen: Date.now() }).catch(() => {});
-    }, 60000);
-    return () => clearInterval(timer);
-  }, [joined, myDocId]);
-
-  function stopStream() {
-    streamRef.current?.getTracks().forEach((t) => t.stop());
-    streamRef.current = null; setStreamKind("");
-    if (videoRef.current) videoRef.current.srcObject = null;
-  }
-  useEffect(() => () => { streamRef.current?.getTracks().forEach((t) => t.stop()); }, []);
-
-  async function join() {
-    try {
-      await setDoc(doc(db, "voicePresence", myDocId), {
-        channelId: channel.id, uid: user.uid,
-        displayName: profile?.displayName || user.displayName || "名無し",
-        photoURL: profile?.photoURL || user.photoURL || "",
-        muted, deafened, joinedAt: serverTimestamp(), clientJoinedAt: Date.now(), clientLastSeen: Date.now(),
-      });
-    } catch (e) { setError(`ボイス入室に失敗しました: ${e.message}`); }
-  }
-  async function leave() {
-    stopStream();
-    try { await deleteDoc(doc(db, "voicePresence", myDocId)); }
-    catch (e) { setError(`ボイス退室に失敗しました: ${e.message}`); }
-  }
-  async function toggle(kind) {
-    const nextMuted = kind === "mute" ? !muted : muted;
-    const nextDeaf = kind === "deaf" ? !deafened : deafened;
-    setMuted(nextMuted); setDeafened(nextDeaf);
-    if (joined) {
-      try { await updateDoc(doc(db, "voicePresence", myDocId), { muted: nextMuted, deafened: nextDeaf }); }
-      catch (e) { setError(`状態の更新に失敗しました: ${e.message}`); }
-    }
-  }
-  async function startPreview(kind) {
-    try {
-      stopStream();
-      const stream = kind === "camera"
-        ? await navigator.mediaDevices.getUserMedia({ video: true, audio: false })
-        : await navigator.mediaDevices.getDisplayMedia({ video: true });
-      streamRef.current = stream; setStreamKind(kind);
-      if (videoRef.current) { videoRef.current.srcObject = stream; videoRef.current.play().catch(() => {}); }
-      stream.getVideoTracks()[0]?.addEventListener("ended", stopStream);
-    } catch (e) {
-      setError(kind === "camera" ? "カメラを使えませんでした。ブラウザの許可を確認してください。" : "画面共有を開始できませんでした。");
-    }
-  }
-
-  return (
-    <div className="flex-1 overflow-y-auto p-4">
-      <p className="text-sm text-emerald-200/70">
-        擬似ボイスチャンネルです。入室すると他の人から「入っている」ことが見えます。
-        カメラ／画面共有は自分の画面のプレビューだけで、他の人には送信されません（WebRTC未実装）。
-      </p>
-      <div className="grid gap-3 mt-4 sm:grid-cols-2 lg:grid-cols-3">
-        {here.map((p) => (
-          <div key={p.id} className="bg-emerald-950/60 border border-emerald-900 rounded-xl p-4 flex items-center gap-3">
-            <Avatar name={p.displayName} photo={p.photoURL} size="w-12 h-12" />
-            <div className="min-w-0">
-              <p className="font-semibold truncate">{p.displayName}{p.uid === user.uid ? "（あなた）" : ""}</p>
-              <p className="text-xs text-emerald-200/60 flex items-center gap-2 mt-0.5">
-                {p.muted ? <span className="flex items-center gap-1"><MicOff className="w-3.5 h-3.5" />ミュート中</span> : <span className="flex items-center gap-1"><Mic className="w-3.5 h-3.5" />マイクON</span>}
-                {p.deafened && <span className="flex items-center gap-1"><Headphones className="w-3.5 h-3.5" />スピーカーミュート</span>}
-              </p>
+          )}
+          {error && <p className="text-red-300 text-sm mt-2">{error}</p>}
+          <div className="flex items-center gap-1 mt-2 pt-3 border-t border-zinc-800">
+            <button onClick={() => fileRef.current?.click()} aria-label="画像を追加" title="画像"
+              className="p-2 rounded-full text-emerald-400 hover:bg-emerald-500/10"><ImagePlus className="w-5 h-5" /></button>
+            <input ref={fileRef} type="file" accept="image/*" className="hidden"
+              onChange={(e) => { pickImage(e.target.files?.[0]); e.target.value = ""; }} />
+            <button onClick={() => setPollOn(!pollOn)} aria-label="投票を作成" title="投票"
+              className={`p-2 rounded-full hover:bg-emerald-500/10 ${pollOn ? "text-emerald-300 bg-emerald-500/10" : "text-emerald-400"}`}>
+              <BarChart3 className="w-5 h-5" /></button>
+            <div className="ml-auto flex items-center gap-3">
+              {text.length > 0 && (
+                <span className={`text-sm ${remaining < 0 ? "text-red-400 font-bold" : remaining <= 20 ? "text-amber-400" : "text-zinc-500"}`}>{remaining}</span>
+              )}
+              <button disabled={!canPost} onClick={post}
+                className="bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-white font-bold rounded-full px-5 py-1.5">
+                {busy ? "投稿中…" : replyToId ? "返信" : "ポストする"}
+              </button>
             </div>
           </div>
-        ))}
-      </div>
-      {!here.length && <p className="text-emerald-200/60 mt-4">まだ誰も入っていません。</p>}
-      {streamKind && (
-        <div className="mt-4 max-w-lg">
-          <video ref={videoRef} muted playsInline className="w-full rounded-xl border border-emerald-800 bg-black" />
-          <p className="text-xs text-emerald-200/60 mt-1">{streamKind === "camera" ? "カメラ" : "画面共有"}プレビュー（自分だけに表示）</p>
         </div>
-      )}
-      {!streamKind && <video ref={videoRef} muted playsInline className="hidden" />}
-      <div className="flex flex-wrap gap-2 mt-5">
-        {!joined
-          ? <button className={btnCls} onClick={join}>ボイスに入る</button>
-          : <button className="bg-red-700 hover:bg-red-600 font-semibold rounded-lg px-4 py-2" onClick={leave}>退室する</button>}
-        <button className="bg-emerald-900 hover:bg-emerald-800 rounded-lg px-3 py-2 flex items-center gap-1.5" onClick={() => toggle("mute")}>
-          {muted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}{muted ? "ミュート解除" : "ミュート"}
-        </button>
-        <button className="bg-emerald-900 hover:bg-emerald-800 rounded-lg px-3 py-2 flex items-center gap-1.5" onClick={() => toggle("deaf")}>
-          <Headphones className="w-4 h-4" />{deafened ? "スピーカーON" : "スピーカーミュート"}
-        </button>
-        <button className="bg-emerald-900 hover:bg-emerald-800 rounded-lg px-3 py-2 flex items-center gap-1.5" onClick={() => startPreview("camera")}>
-          <Video className="w-4 h-4" />カメラプレビュー
-        </button>
-        <button className="bg-emerald-900 hover:bg-emerald-800 rounded-lg px-3 py-2 flex items-center gap-1.5" onClick={() => startPreview("screen")}>
-          <MonitorUp className="w-4 h-4" />画面共有プレビュー
-        </button>
-        {streamKind && <button className="bg-emerald-900 hover:bg-emerald-800 rounded-lg px-3 py-2" onClick={stopStream}>プレビュー停止</button>}
       </div>
-      <h3 className="font-bold mt-8 mb-2 flex items-center gap-2"><Bell className="w-4 h-4" />鉄道サウンドボード</h3>
-      <div className="flex flex-wrap gap-2">
-        {SOUNDS.map((s) => (
-          <button key={s.id} onClick={() => { try { s.play(); } catch { setError("音を再生できませんでした。"); } }}
-            className="bg-teal-800 hover:bg-teal-700 rounded-full px-4 py-2 text-sm font-semibold">{s.label}</button>
-        ))}
-      </div>
-      <p className="text-xs text-emerald-200/50 mt-2">音は自分の端末でのみ再生されます。</p>
     </div>
   );
 }
 
-export default function VerdantCord() {
+function FollowButton({ me, profile, target, onFollow }) {
+  if (!target || target.id === me.uid) return null;
+  const following = (profile?.following || []).includes(target.id);
+  return (
+    <button onClick={(e) => { e.stopPropagation(); onFollow(target); }}
+      className={following
+        ? "border border-zinc-700 text-white font-bold rounded-full px-4 py-1.5 text-sm hover:border-red-500 hover:text-red-400 shrink-0"
+        : "bg-white text-black font-bold rounded-full px-4 py-1.5 text-sm hover:bg-zinc-200 shrink-0"}>
+      {following ? "フォロー中" : "フォロー"}
+    </button>
+  );
+}
+
+function UserRow({ user, me, profile, onOpen, onFollow }) {
+  if (!user) return null;
+  return (
+    <div className="flex items-center gap-3 px-4 py-3 hover:bg-white/[0.03] cursor-pointer" onClick={() => onOpen(user.id)}>
+      <Avatar user={user} />
+      <div className="flex-1 min-w-0">
+        <div className="flex items-center gap-1 font-bold truncate">
+          <span className="truncate">{user.displayName || "名無し"}</span><OfficialBadge user={user} />
+        </div>
+        <div className="text-zinc-500 text-sm truncate">@{user.handle || "railfan"}</div>
+        {user.bio && <div className="text-sm truncate mt-0.5">{user.bio}</div>}
+      </div>
+      <FollowButton me={me} profile={profile} target={user} onFollow={onFollow} />
+    </div>
+  );
+}
+
+function PostCard({ post, author, me, profile, usersById, onOpen, onOpenProfile, onHashtag, onMention,
+  onLike, onRepost, onBookmark, onDelete, onVote, onShare, detail = false }) {
+  const liked = (post.likes || []).includes(me.uid);
+  const reposted = (post.reposts || []).includes(me.uid);
+  const bookmarked = (profile?.bookmarks || []).includes(post.id);
+  const poll = post.poll;
+  const pollTotal = poll ? poll.options.reduce((s, o) => s + (o.votes?.length || 0), 0) : 0;
+  const myVote = poll ? poll.options.findIndex((o) => (o.votes || []).includes(me.uid)) : -1;
+  const act = (fn) => (e) => { e.stopPropagation(); fn?.(); };
+  return (
+    <article onClick={() => !detail && onOpen?.(post.id)}
+      className={`px-4 py-3 border-b border-zinc-800 ${detail ? "" : "hover:bg-white/[0.02] cursor-pointer"}`}>
+      <div className="flex gap-3">
+        <button onClick={act(() => onOpenProfile?.(post.authorId))} className="shrink-0 self-start">
+          <Avatar user={author} size={detail ? "w-12 h-12" : "w-10 h-10"} />
+        </button>
+        <div className="flex-1 min-w-0">
+          <div className="flex items-center gap-1 text-[15px] min-w-0">
+            <button onClick={act(() => onOpenProfile?.(post.authorId))} className="font-bold truncate hover:underline">
+              {author?.displayName || "名無し"}
+            </button>
+            <OfficialBadge user={author} />
+            <span className="text-zinc-500 truncate">@{author?.handle || "railfan"}</span>
+            <span className="text-zinc-500 shrink-0">· {relTime(post)}</span>
+            {post.authorId === me.uid && (
+              <button onClick={act(() => onDelete?.(post))} aria-label="投稿を削除" title="削除"
+                className="ml-auto p-1.5 -mr-1.5 rounded-full text-zinc-500 hover:text-red-400 hover:bg-red-500/10 shrink-0">
+                <Trash2 className="w-4 h-4" /></button>
+            )}
+          </div>
+          {post.replyToId && <div className="text-zinc-500 text-sm">返信先の投稿への返信</div>}
+          <RichText text={post.text} onHashtag={onHashtag} onMention={onMention} />
+          {post.imageDataUrl && (
+            <img src={post.imageDataUrl} alt="" className="mt-3 rounded-2xl border border-zinc-800 max-h-[510px] w-full object-cover" />
+          )}
+          {poll && (
+            <div className="mt-3 space-y-2" onClick={(e) => e.stopPropagation()}>
+              {poll.options.map((o, i) => {
+                const n = o.votes?.length || 0;
+                const pct = pollTotal ? Math.round((n / pollTotal) * 100) : 0;
+                return (
+                  <button key={i} onClick={() => onVote?.(post, i)}
+                    className={`relative w-full text-left border rounded-full px-4 py-2 overflow-hidden ${myVote === i ? "border-emerald-400" : "border-zinc-700 hover:bg-emerald-500/10"}`}>
+                    {myVote >= 0 && <span className="absolute inset-y-0 left-0 bg-emerald-500/20" style={{ width: `${pct}%` }} />}
+                    <span className="relative flex justify-between gap-2">
+                      <span className="flex items-center gap-1.5">{o.label}{myVote === i && <Check className="w-4 h-4 text-emerald-400" />}</span>
+                      {myVote >= 0 && <span className="font-bold">{pct}%</span>}
+                    </span>
+                  </button>
+                );
+              })}
+              <div className="text-zinc-500 text-sm">{pollTotal}票</div>
+            </div>
+          )}
+          <div className="flex items-center justify-between max-w-[425px] mt-2 -ml-2 text-zinc-500 text-[13px]">
+            <button onClick={act(() => onOpen?.(post.id))} aria-label="返信" title="返信"
+              className="flex items-center gap-1 p-2 rounded-full hover:text-emerald-400 hover:bg-emerald-500/10">
+              <MessageCircle className="w-[18px] h-[18px]" />{post.replyCount ? <span>{post.replyCount}</span> : null}
+            </button>
+            <button onClick={act(() => onRepost?.(post))} aria-label="リポスト" title="リポスト"
+              className={`flex items-center gap-1 p-2 rounded-full hover:bg-emerald-500/10 ${reposted ? "text-emerald-400" : "hover:text-emerald-400"}`}>
+              <Repeat2 className="w-[19px] h-[19px]" />{(post.reposts?.length) ? <span>{post.reposts.length}</span> : null}
+            </button>
+            <button onClick={act(() => onLike?.(post))} aria-label="いいね" title="いいね"
+              className={`flex items-center gap-1 p-2 rounded-full hover:bg-pink-500/10 ${liked ? "text-pink-500" : "hover:text-pink-500"}`}>
+              <Heart className={`w-[18px] h-[18px] ${liked ? "fill-pink-500" : ""}`} />{(post.likes?.length) ? <span>{post.likes.length}</span> : null}
+            </button>
+            <button onClick={act(() => onBookmark?.(post))} aria-label="ブックマーク" title="ブックマーク"
+              className={`p-2 rounded-full hover:bg-emerald-500/10 ${bookmarked ? "text-emerald-400" : "hover:text-emerald-400"}`}>
+              <Bookmark className={`w-[18px] h-[18px] ${bookmarked ? "fill-emerald-400" : ""}`} />
+            </button>
+            <button onClick={act(() => onShare?.(post))} aria-label="共有" title="共有"
+              className="p-2 rounded-full hover:text-emerald-400 hover:bg-emerald-500/10">
+              <Share className="w-[18px] h-[18px]" />
+            </button>
+          </div>
+        </div>
+      </div>
+    </article>
+  );
+}
+
+function Empty({ title, sub }) {
+  return (
+    <div className="px-8 py-12 text-center">
+      <p className="text-2xl font-extrabold">{title}</p>
+      {sub && <p className="text-zinc-500 mt-2 text-[15px]">{sub}</p>}
+    </div>
+  );
+}
+function Header({ title, sub, onBack, children }) {
+  return (
+    <div className="sticky top-0 z-20 bg-black/65 backdrop-blur-md border-b border-zinc-800">
+      <div className="flex items-center gap-4 px-4 h-[53px]">
+        {onBack && (
+          <button onClick={onBack} aria-label="戻る" className="p-2 -ml-2 rounded-full hover:bg-white/10">
+            <ArrowLeft className="w-5 h-5" /></button>
+        )}
+        <div className="min-w-0">
+          <h2 className="font-extrabold text-xl leading-tight truncate">{title}</h2>
+          {sub && <p className="text-zinc-500 text-[13px] leading-tight truncate">{sub}</p>}
+        </div>
+        <div className="ml-auto">{children}</div>
+      </div>
+    </div>
+  );
+}
+
+export default function App() {
   const [user, setUser] = useState(undefined); // undefined=確認中
   const [profile, setProfile] = useState(null);
   const [users, setUsers] = useState([]);
-  const [servers, setServers] = useState([]);
-  const [channels, setChannels] = useState([]);
-  const [messages, setMessages] = useState([]);
-  const [presence, setPresence] = useState([]);
-  const [serverId, setServerId] = useState("main");
-  const [channelId, setChannelId] = useState("main-general");
+  const [posts, setPosts] = useState([]);
+  const [notifications, setNotifications] = useState([]);
+  const [dmMessages, setDmMessages] = useState([]);
+  const [view, setView] = useState({ type: "home" });
+  const [homeTab, setHomeTab] = useState("recommend");
+  const [searchQ, setSearchQ] = useState("");
   const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
-  const [showChannels, setShowChannels] = useState(false);
-  const [showMembers, setShowMembers] = useState(false);
-  const [search, setSearch] = useState("");
-  const [showPins, setShowPins] = useState(false);
-  const [draft, setDraft] = useState("");
-  const [pendingImage, setPendingImage] = useState("");
-  const [modal, setModal] = useState(""); // server | channel | poll | name
-  const [serverForm, setServerForm] = useState({ name: "", icon: "🚃" });
-  const [channelForm, setChannelForm] = useState({ name: "", type: "text" });
-  const [pollForm, setPollForm] = useState({ question: "", options: ["", ""] });
-  const [nameForm, setNameForm] = useState("");
-  const fileRef = useRef(null);
-  const bottomRef = useRef(null);
+  const [toast, setToast] = useState("");
+  const [composeOpen, setComposeOpen] = useState(false);
+  const [editOpen, setEditOpen] = useState(false);
+  const [tick, setTick] = useState(Date.now());
 
   useEffect(() => watchAuth((u) => setUser(u || null)), []);
+  useEffect(() => {
+    const t = setInterval(() => setTick(Date.now()), 60000);
+    return () => clearInterval(t);
+  }, []);
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(""), 2600);
+    return () => clearTimeout(t);
+  }, [toast]);
 
-  // プロフィール作成・購読・lastSeen更新
+  // プロフィール作成（不足フィールドだけ補う）・購読・lastSeen
   useEffect(() => {
     if (!user) { setProfile(null); return; }
     let unsub = () => {};
@@ -639,13 +546,25 @@ export default function VerdantCord() {
         const ref = doc(db, "users", user.uid);
         const snap = await getDoc(ref);
         if (!snap.exists()) {
+          const handle = await uniqueHandle(user.email?.split("@")[0] || user.uid.slice(0, 8), user.uid);
           await setDoc(ref, {
             displayName: user.displayName || (user.email ? user.email.split("@")[0] : "名無し"),
-            photoURL: user.photoURL || "", role: "member",
+            handle, bio: "", photoURL: user.photoURL || "", role: "member",
+            followers: [], following: [], bookmarks: [],
             lastSeen: serverTimestamp(), createdAt: serverTimestamp(),
           });
         } else {
-          await updateDoc(ref, { lastSeen: serverTimestamp() }).catch(() => {});
+          const d = snap.data();
+          const patch = { lastSeen: serverTimestamp() };
+          if (!d.handle) patch.handle = await uniqueHandle(user.email?.split("@")[0] || user.uid.slice(0, 8), user.uid);
+          if (d.bio === undefined) patch.bio = "";
+          if (!Array.isArray(d.followers)) patch.followers = [];
+          if (!Array.isArray(d.following)) patch.following = [];
+          if (!Array.isArray(d.bookmarks)) patch.bookmarks = [];
+          if (!d.displayName && user.displayName) patch.displayName = user.displayName;
+          if (!d.photoURL && user.photoURL) patch.photoURL = user.photoURL;
+          // role は既存値を絶対に上書きしない
+          await updateDoc(ref, patch).catch(() => {});
         }
         unsub = onSnapshot(ref, (s) => setProfile(s.exists() ? { id: s.id, ...s.data() } : null),
           (e) => setError(`プロフィールの読み込みに失敗しました: ${e.message}`));
@@ -657,440 +576,831 @@ export default function VerdantCord() {
     return () => { unsub(); clearInterval(timer); };
   }, [user]);
 
-  // 初期サーバー／チャンネル（固定ID・無ければ作る）
-  useEffect(() => {
-    if (!user) return;
-    (async () => {
-      try {
-        const sRef = doc(db, "servers", DEFAULT_SERVER.id);
-        if (!(await getDoc(sRef)).exists()) {
-          await setDoc(sRef, { name: DEFAULT_SERVER.name, icon: DEFAULT_SERVER.icon, ownerId: user.uid, createdAt: serverTimestamp(), clientCreatedAt: Date.now() });
-        }
-        for (const ch of DEFAULT_CHANNELS) {
-          const cRef = doc(db, "channels", ch.id);
-          if (!(await getDoc(cRef)).exists()) {
-            await setDoc(cRef, { serverId: ch.serverId, name: ch.name, type: ch.type, topic: ch.topic, createdAt: serverTimestamp(), clientCreatedAt: Date.now() });
-          }
-        }
-      } catch (e) { setError(`初期データの準備に失敗しました: ${e.message}`); }
-    })();
-  }, [user]);
-
   useEffect(() => {
     if (!user) return;
     const unsubs = [
-      onSnapshot(collection(db, "users"), (s) => setUsers(s.docs.map((d) => ({ id: d.id, ...d.data() }))),
-        (e) => setError(`メンバー一覧の読み込みに失敗しました: ${e.message}`)),
-      onSnapshot(collection(db, "servers"), (s) => {
-        const list = s.docs.map((d) => ({ id: d.id, ...d.data() }));
-        list.sort((a, b) => (a.clientCreatedAt || 0) - (b.clientCreatedAt || 0));
-        setServers(list);
-      }, (e) => setError(`サーバー一覧の読み込みに失敗しました: ${e.message}`)),
-      onSnapshot(collection(db, "voicePresence"), (s) => setPresence(s.docs.map((d) => ({ id: d.id, ...d.data() }))),
-        (e) => setError(`ボイス状態の読み込みに失敗しました: ${e.message}`)),
+      onSnapshot(collection(db, "users"),
+        (s) => setUsers(s.docs.map((d) => ({ id: d.id, ...d.data() }))),
+        (e) => setError(`ユーザーの読み込みに失敗しました: ${e.message}`)),
+      onSnapshot(query(collection(db, "posts"), orderBy("createdAt", "desc"), limit(300)),
+        (s) => setPosts(s.docs.map((d) => ({ id: d.id, ...d.data() }))
+          .sort((a, b) => (tsMillis(b.createdAt) || b.clientCreatedAt || 0) - (tsMillis(a.createdAt) || a.clientCreatedAt || 0))),
+        (e) => setError(`タイムラインの読み込みに失敗しました: ${e.message}`)),
+      onSnapshot(query(collection(db, "notifications"), where("toUid", "==", user.uid)),
+        (s) => setNotifications(s.docs.map((d) => ({ id: d.id, ...d.data() }))
+          .sort((a, b) => (tsMillis(b.createdAt) || b.clientCreatedAt || 0) - (tsMillis(a.createdAt) || a.clientCreatedAt || 0))),
+        () => {}),
+      onSnapshot(query(collection(db, "dmMessages"), where("participants", "array-contains", user.uid)),
+        (s) => setDmMessages(s.docs.map((d) => ({ id: d.id, ...d.data() }))
+          .sort((a, b) => (tsMillis(a.createdAt) || a.clientCreatedAt || 0) - (tsMillis(b.createdAt) || b.clientCreatedAt || 0))),
+        () => {}),
     ];
     return () => unsubs.forEach((u) => u());
   }, [user]);
 
-  useEffect(() => {
-    if (!user || !serverId) return;
-    const q = query(collection(db, "channels"), where("serverId", "==", serverId));
-    return onSnapshot(q, (s) => {
-      const list = s.docs.map((d) => ({ id: d.id, ...d.data() }));
-      const order = { text: 0, forum: 1, voice: 2 };
-      list.sort((a, b) => (order[a.type] - order[b.type]) || ((a.clientCreatedAt || 0) - (b.clientCreatedAt || 0)));
-      setChannels(list);
-    }, (e) => setError(`チャンネル一覧の読み込みに失敗しました: ${e.message}`));
-  }, [user, serverId]);
-
-  const channel = channels.find((c) => c.id === channelId) || channels[0] || null;
-  useEffect(() => {
-    if (channels.length && !channels.some((c) => c.id === channelId)) setChannelId(channels[0].id);
-  }, [channels, channelId]);
-
-  useEffect(() => {
-    if (!user || !channel || channel.type !== "text") { setMessages([]); return; }
-    const q = query(collection(db, "messages"), where("channelId", "==", channel.id));
-    return onSnapshot(q, (s) => {
-      const list = s.docs.map((d) => ({ id: d.id, ...d.data() }));
-      list.sort((a, b) => (a.clientCreatedAt || 0) - (b.clientCreatedAt || 0));
-      setMessages(list.slice(-300));
-    }, (e) => setError(`メッセージの読み込みに失敗しました: ${e.message}`));
-  }, [user, channel?.id, channel?.type]);
-
-  useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages.length, channel?.id]);
-
   const usersById = useMemo(() => Object.fromEntries(users.map((u) => [u.id, u])), [users]);
-  const shownMessages = useMemo(() => {
-    const kw = search.trim().toLowerCase();
-    const base = showPins ? messages.filter((m) => m.pinned) : messages;
-    if (!kw) return base;
-    return base.filter((m) => (m.text || "").toLowerCase().includes(kw) || (m.poll?.question || "").toLowerCase().includes(kw));
-  }, [messages, search, showPins]);
-
-  if (user === undefined) {
-    return <div className="h-full flex items-center justify-center text-emerald-200">読み込み中…</div>;
-  }
-  if (!user) return <LoginScreen />;
-
-  const myName = profile?.displayName || user.displayName || "名無し";
-  const isOfficial = profile?.role === "official";
-
-  async function sendMessage(e) {
-    e.preventDefault();
-    let text = draft.trim();
-    if (!text && !pendingImage) return;
-    let type = "text";
-    if (text.startsWith("/announce")) {
-      if (!isOfficial) { setError("公式告知（/announce）は公式アカウントだけが使えます。"); return; }
-      text = text.replace(/^\/announce\s*/, "");
-      if (!text) { setError("/announce のあとに告知文を書いてください。"); return; }
-      type = "announce";
+  const unread = notifications.filter((n) => !n.read).length;
+  const trends = useMemo(() => {
+    const counts = {};
+    for (const p of posts) {
+      for (const m of String(p.text || "").matchAll(/#[^\s#@]+/g)) counts[m[0]] = (counts[m[0]] || 0) + 1;
     }
+    return Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 8);
+  }, [posts]);
+  const recommended = useMemo(() => users
+    .filter((u) => u.id !== user?.uid && !(profile?.following || []).includes(u.id))
+    .sort((a, b) => (b.followers?.length || 0) - (a.followers?.length || 0)).slice(0, 3),
+  [users, user, profile]);
+
+  async function notify(toUid, type, postId, text = "") {
+    if (!toUid || toUid === user.uid) return;
     try {
-      await addDoc(collection(db, "messages"), {
-        channelId: channel.id, serverId, type, text,
-        imageDataUrl: pendingImage || "",
-        authorId: user.uid, authorName: myName, authorPhoto: profile?.photoURL || user.photoURL || "",
-        reactions: {}, pinned: false, poll: null,
+      await addDoc(collection(db, "notifications"), {
+        toUid, fromUid: user.uid, type, postId: postId || null,
+        text: String(text || "").slice(0, 80), read: false,
         createdAt: serverTimestamp(), clientCreatedAt: Date.now(),
       });
-      setDraft(""); setPendingImage("");
-    } catch (err) { setError(`送信に失敗しました: ${err.message}`); }
+    } catch { /* 通知失敗は本体の操作を失敗にしない */ }
   }
-  async function attachFile(file) {
-    try { setPendingImage(await compressImage(file)); }
-    catch (err) { setError(err.message); }
-  }
-  async function createPoll(e) {
-    e.preventDefault();
-    const options = pollForm.options.map((o) => o.trim()).filter(Boolean);
-    if (!pollForm.question.trim() || options.length < 2) { setError("投票の質問と、選択肢を2つ以上入力してください。"); return; }
-    try {
-      await addDoc(collection(db, "messages"), {
-        channelId: channel.id, serverId, type: "poll", text: "", imageDataUrl: "",
-        authorId: user.uid, authorName: myName, authorPhoto: profile?.photoURL || user.photoURL || "",
-        reactions: {}, pinned: false,
-        poll: { question: pollForm.question.trim(), options: options.map((t) => ({ text: t, votes: [] })) },
-        createdAt: serverTimestamp(), clientCreatedAt: Date.now(),
-      });
-      setPollForm({ question: "", options: ["", ""] }); setModal("");
-    } catch (err) { setError(`投票の作成に失敗しました: ${err.message}`); }
-  }
-  async function vote(message, idx) {
+  async function toggleArrayField(post, field, type) {
+    let added = false;
     try {
       await runTransaction(db, async (tx) => {
-        const ref = doc(db, "messages", message.id);
-        const snap = await tx.get(ref);
-        if (!snap.exists() || !snap.data().poll) return;
-        const poll = snap.data().poll;
-        poll.options = poll.options.map((o, i) => ({
-          ...o,
-          votes: i === idx
-            ? (o.votes?.includes(user.uid) ? o.votes : [...(o.votes || []), user.uid])
-            : (o.votes || []).filter((v) => v !== user.uid),
-        }));
-        tx.update(ref, { poll });
-      });
-    } catch (err) { setError(`投票に失敗しました: ${err.message}`); }
-  }
-  async function react(message, emoji) {
-    try {
-      await runTransaction(db, async (tx) => {
-        const ref = doc(db, "messages", message.id);
+        const ref = doc(db, "posts", post.id);
         const snap = await tx.get(ref);
         if (!snap.exists()) return;
-        const reactions = { ...(snap.data().reactions || {}) };
-        const list = reactions[emoji] || [];
-        reactions[emoji] = list.includes(user.uid) ? list.filter((v) => v !== user.uid) : [...list, user.uid];
-        tx.update(ref, { reactions });
+        const arr = snap.data()[field] || [];
+        added = !arr.includes(user.uid);
+        tx.update(ref, { [field]: added ? [...arr, user.uid] : arr.filter((x) => x !== user.uid) });
       });
-    } catch (err) { setError(`リアクションに失敗しました: ${err.message}`); }
+      if (added) notify(post.authorId, type, post.id, post.text);
+    } catch (e) { setError(`操作に失敗しました: ${e.message}`); }
   }
-  async function togglePin(message) {
-    try { await updateDoc(doc(db, "messages", message.id), { pinned: !message.pinned }); }
-    catch (err) { setError(`ピン留めの切替に失敗しました: ${err.message}`); }
-  }
-  async function createServer(e) {
-    e.preventDefault();
-    if (!serverForm.name.trim()) { setError("サーバー名を入力してください。"); return; }
+  const onLike = (post) => toggleArrayField(post, "likes", "like");
+  const onRepost = (post) => toggleArrayField(post, "reposts", "repost");
+  async function onBookmark(post) {
+    const has = (profile?.bookmarks || []).includes(post.id);
     try {
-      const ref = await addDoc(collection(db, "servers"), {
-        name: serverForm.name.trim(), icon: serverForm.icon.trim() || "🚃",
-        ownerId: user.uid, createdAt: serverTimestamp(), clientCreatedAt: Date.now(),
+      await updateDoc(doc(db, "users", user.uid), {
+        bookmarks: has ? arrayRemove(post.id) : arrayUnion(post.id),
       });
-      const chRef = await addDoc(collection(db, "channels"), {
-        serverId: ref.id, name: "雑談", type: "text", topic: "",
-        createdAt: serverTimestamp(), clientCreatedAt: Date.now(),
+      setToast(has ? "ブックマークから削除しました" : "ブックマークに追加しました");
+    } catch (e) { setError(`ブックマークに失敗しました: ${e.message}`); }
+  }
+  async function onVote(post, idx) {
+    try {
+      await runTransaction(db, async (tx) => {
+        const ref = doc(db, "posts", post.id);
+        const snap = await tx.get(ref);
+        if (!snap.exists() || !snap.data().poll) return;
+        const options = snap.data().poll.options.map((o, i) => ({
+          label: o.label,
+          votes: i === idx
+            ? [...new Set([...(o.votes || []), user.uid])]
+            : (o.votes || []).filter((x) => x !== user.uid),
+        }));
+        tx.update(ref, { poll: { options } });
       });
-      setServerId(ref.id); setChannelId(chRef.id);
-      setServerForm({ name: "", icon: "🚃" }); setModal("");
-    } catch (err) { setError(`サーバー作成に失敗しました: ${err.message}`); }
+    } catch (e) { setError(`投票に失敗しました: ${e.message}`); }
   }
-  async function createChannel(e) {
-    e.preventDefault();
-    if (!channelForm.name.trim()) { setError("チャンネル名を入力してください。"); return; }
+  async function onDelete(post) {
+    if (!window.confirm("この投稿を削除しますか？")) return;
     try {
-      const ref = await addDoc(collection(db, "channels"), {
-        serverId, name: channelForm.name.trim(), type: channelForm.type, topic: "",
-        createdAt: serverTimestamp(), clientCreatedAt: Date.now(),
+      await deleteDoc(doc(db, "posts", post.id));
+      if (post.replyToId) {
+        await updateDoc(doc(db, "posts", post.replyToId), { replyCount: increment(-1) }).catch(() => {});
+      }
+      setToast("投稿を削除しました");
+      if (view.type === "post" && view.postId === post.id) setView({ type: "home" });
+    } catch (e) { setError(`削除に失敗しました: ${e.message}`); }
+  }
+  async function onShare(post) {
+    const url = window.location.href.split("#")[0];
+    const text = `${post.text || ""}\n${url}`;
+    try {
+      if (navigator.share) { await navigator.share({ text: post.text || "RailCord", url }); return; }
+      await navigator.clipboard.writeText(text);
+      setToast("投稿をコピーしました");
+    } catch { /* 共有キャンセル等は無視 */ }
+  }
+  async function onFollow(target) {
+    const following = (profile?.following || []).includes(target.id);
+    try {
+      await runTransaction(db, async (tx) => {
+        const meRef = doc(db, "users", user.uid);
+        const targetRef = doc(db, "users", target.id);
+        const [meSnap, targetSnap] = await Promise.all([tx.get(meRef), tx.get(targetRef)]);
+        if (!meSnap.exists() || !targetSnap.exists()) return;
+        const myFollowing = meSnap.data().following || [];
+        const theirFollowers = targetSnap.data().followers || [];
+        if (following) {
+          tx.update(meRef, { following: myFollowing.filter((x) => x !== target.id) });
+          tx.update(targetRef, { followers: theirFollowers.filter((x) => x !== user.uid) });
+        } else {
+          tx.update(meRef, { following: [...new Set([...myFollowing, target.id])] });
+          tx.update(targetRef, { followers: [...new Set([...theirFollowers, user.uid])] });
+        }
       });
-      setChannelId(ref.id); setChannelForm({ name: "", type: "text" }); setModal("");
-    } catch (err) { setError(`チャンネル作成に失敗しました: ${err.message}`); }
+      if (!following) notify(target.id, "follow", null, "");
+    } catch (e) { setError(`フォロー操作に失敗しました: ${e.message}`); }
   }
-  async function changeName(e) {
-    e.preventDefault();
-    if (!nameForm.trim()) { setError("表示名を入力してください。"); return; }
-    try {
-      await updateDoc(doc(db, "users", user.uid), { displayName: nameForm.trim() });
-      await updateProfile(auth.currentUser, { displayName: nameForm.trim() }).catch(() => {});
-      setModal(""); setNotice("表示名を変更しました。");
-    } catch (err) { setError(`表示名の変更に失敗しました: ${err.message}`); }
+  const goProfile = (uid) => setView({ type: "profile", uid });
+  const goPost = (postId) => setView({ type: "post", postId });
+  const goSearch = (q) => { setSearchQ(q); setView({ type: "search" }); };
+  const goMention = (handle) => {
+    const found = users.find((u) => (u.handle || "").toLowerCase() === handle.toLowerCase());
+    if (found) goProfile(found.id); else goSearch(`@${handle}`);
+  };
+  const cardProps = {
+    me: user, profile, usersById,
+    onOpen: goPost, onOpenProfile: goProfile,
+    onHashtag: goSearch, onMention: goMention,
+    onLike, onRepost, onBookmark, onDelete, onVote, onShare,
+  };
+  const renderPost = (post, detail = false) => (
+    <PostCard key={post.id} post={post} author={usersById[post.authorId]} detail={detail} {...cardProps} />
+  );
+
+  if (user === undefined) {
+    return <div className="min-h-full bg-black flex items-center justify-center"><TrainFront className="w-14 h-14 text-emerald-400 animate-pulse" /></div>;
   }
-  async function doLogout() {
+  if (!user) return <LoginScreen />;
+  const myProfile = profile || { id: user.uid, displayName: user.displayName || "名無し", handle: "railfan", photoURL: user.photoURL || "" };
+
+  const timeline = posts.filter((p) => !p.replyToId);
+  const homePosts = homeTab === "following"
+    ? timeline.filter((p) => p.authorId === user.uid || (profile?.following || []).includes(p.authorId))
+    : timeline;
+  const detailPost = view.type === "post" ? posts.find((p) => p.id === view.postId) : null;
+  const detailReplies = detailPost
+    ? posts.filter((p) => p.replyToId === detailPost.id)
+        .sort((a, b) => (tsMillis(a.createdAt) || a.clientCreatedAt || 0) - (tsMillis(b.createdAt) || b.clientCreatedAt || 0))
+    : [];
+  const bookmarkPosts = posts.filter((p) => (profile?.bookmarks || []).includes(p.id));
+  const q = searchQ.trim().toLowerCase();
+  const searchPosts = q ? posts.filter((p) => String(p.text || "").toLowerCase().includes(q.replace(/^#/, "#"))) : [];
+  const searchUsers = q ? users.filter((u) =>
+    (u.displayName || "").toLowerCase().includes(q.replace(/^@/, "")) ||
+    (u.handle || "").toLowerCase().includes(q.replace(/^@/, ""))) : [];
+  const searchTags = q ? trends.filter(([tag]) => tag.toLowerCase().includes(q)) : trends;
+
+  async function openNotifications() {
+    setView({ type: "notifications" });
+    const unreadDocs = notifications.filter((n) => !n.read);
+    if (!unreadDocs.length) return;
     try {
-      await Promise.all(presence.filter((p) => p.uid === user.uid)
-        .map((p) => deleteDoc(doc(db, "voicePresence", p.id)).catch(() => {})));
-      await logout();
-    } catch (err) { setError(`ログアウトに失敗しました: ${err.message}`); }
+      const batch = writeBatch(db);
+      unreadDocs.forEach((n) => batch.update(doc(db, "notifications", n.id), { read: true }));
+      await batch.commit();
+    } catch { /* 既読化失敗は表示を止めない */ }
   }
 
-  const channelIcon = (t) => t === "voice" ? <Volume2 className="w-4 h-4 shrink-0" />
-    : t === "forum" ? <MessageSquare className="w-4 h-4 shrink-0" /> : <Hash className="w-4 h-4 shrink-0" />;
-  const now = Date.now();
-  const sortedUsers = [...users].sort((a, b) => (tsMillis(b.lastSeen) - tsMillis(a.lastSeen)));
+  const navItems = [
+    { type: "home", label: "ホーム", icon: Home },
+    { type: "search", label: "検索", icon: Search },
+    { type: "notifications", label: "通知", icon: Bell, badge: unread },
+    { type: "messages", label: "メッセージ", icon: Mail },
+    { type: "bookmarks", label: "ブックマーク", icon: Bookmark },
+    { type: "spaces", label: "スペース", icon: AudioLines },
+    { type: "profile", label: "プロフィール", icon: User },
+  ];
+  function navTo(item) {
+    if (item.type === "notifications") { openNotifications(); return; }
+    if (item.type === "profile") { setView({ type: "profile", uid: user.uid }); return; }
+    setView({ type: item.type });
+  }
+  const isActive = (item) => view.type === item.type ||
+    (item.type === "home" && view.type === "post") ||
+    (item.type === "profile" && view.type === "profile" && view.uid === user.uid);
 
-  return (
-    <div className="h-full flex bg-[#04100c] text-emerald-50 overflow-hidden">
-      {/* サーバーレール */}
-      <nav className="w-16 shrink-0 bg-[#02100b] border-r border-emerald-950 flex flex-col items-center py-3 gap-2 overflow-y-auto">
-        <div className="w-11 h-11 rounded-2xl bg-emerald-600 flex items-center justify-center mb-1" title="RailCord">
-          <TrainFront className="w-6 h-6" />
-        </div>
-        {servers.map((s) => (
-          <button key={s.id} title={s.name}
-            onClick={() => { setServerId(s.id); setShowChannels(true); }}
-            className={`w-11 h-11 rounded-full text-lg flex items-center justify-center border-2 ${s.id === serverId ? "border-emerald-300 bg-emerald-800 rounded-2xl" : "border-transparent bg-emerald-950 hover:rounded-2xl"}`}>
-            {s.icon || "🚃"}
-          </button>
-        ))}
-        <button title="サーバーを追加" onClick={() => setModal("server")}
-          className="w-11 h-11 rounded-full bg-emerald-950 hover:bg-emerald-700 flex items-center justify-center">
-          <Plus className="w-5 h-5" />
-        </button>
-      </nav>
-
-      {/* チャンネル一覧 */}
-      <aside className={`${showChannels ? "fixed inset-y-0 left-16 z-40 flex" : "hidden"} lg:static lg:flex w-60 shrink-0 flex-col bg-[#062018] border-r border-emerald-950`}>
-        <div className="px-4 py-3.5 border-b border-emerald-950 flex items-center justify-between">
-          <h1 className="font-bold truncate">{servers.find((s) => s.id === serverId)?.name || "RailCord"}</h1>
-          <button className="lg:hidden" aria-label="閉じる" onClick={() => setShowChannels(false)}><X className="w-5 h-5" /></button>
-        </div>
-        <div className="flex-1 overflow-y-auto p-2 space-y-0.5">
-          {["text", "forum", "voice"].map((type) => (
-            <div key={type}>
-              <p className="px-2 pt-3 pb-1 text-[11px] font-bold tracking-wider text-emerald-200/50">
-                {type === "text" ? "テキストチャンネル" : type === "forum" ? "フォーラム" : "ボイスチャンネル"}
-              </p>
-              {channels.filter((c) => c.type === type).map((c) => (
-                <div key={c.id}>
-                  <button onClick={() => { setChannelId(c.id); setShowChannels(false); setShowPins(false); }}
-                    className={`w-full flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-left ${channel?.id === c.id ? "bg-emerald-800 text-white" : "text-emerald-100/80 hover:bg-emerald-900/60"}`}>
-                    {channelIcon(c.type)}<span className="truncate">{c.name}</span>
-                  </button>
-                  {c.type === "voice" && presence.filter((p) => p.channelId === c.id
-                    && Date.now() - (p.clientLastSeen || p.clientJoinedAt || 0) < 3 * 60 * 1000).map((p) => (
-                    <p key={p.id} className="pl-8 py-0.5 text-sm text-emerald-200/70 flex items-center gap-1.5 truncate">
-                      <Avatar name={p.displayName} photo={p.photoURL} size="w-5 h-5" />{p.displayName}
-                      {p.muted && <MicOff className="w-3.5 h-3.5" />}
-                    </p>
-                  ))}
-                </div>
-              ))}
-            </div>
-          ))}
-          {!channels.length && <p className="px-2 py-4 text-sm text-emerald-200/60">チャンネルを読み込み中…</p>}
-          <button onClick={() => setModal("channel")}
-            className="w-full flex items-center gap-1.5 rounded-lg px-2 py-1.5 mt-3 text-emerald-300 hover:bg-emerald-900/60">
-            <Plus className="w-4 h-4" />チャンネルを追加
-          </button>
-        </div>
-        <div className="p-3 bg-[#04170f] flex items-center gap-2">
-          <Avatar name={myName} photo={profile?.photoURL || user.photoURL} />
-          <div className="min-w-0 flex-1">
-            <p className="font-semibold truncate text-sm flex items-center gap-1.5">{myName}
-              {isOfficial && <span className="text-[10px] bg-amber-400 text-amber-950 font-bold rounded px-1 py-0.5">公式</span>}
-            </p>
-            <button className="text-xs text-emerald-300 hover:underline" onClick={() => { setNameForm(myName); setModal("name"); }}>表示名を変更</button>
-          </div>
-          <button title="ログアウト" onClick={doLogout} className="text-emerald-200/70 hover:text-white"><LogOut className="w-5 h-5" /></button>
-        </div>
-      </aside>
-
-      {/* メイン */}
-      <main className="flex-1 min-w-0 flex flex-col bg-[#0a2a1e]">
-        <header className="px-3 py-3 border-b border-emerald-950 flex items-center gap-2 flex-wrap">
-          <button className="lg:hidden" aria-label="チャンネル一覧" onClick={() => setShowChannels(true)}><Menu className="w-5 h-5" /></button>
-          {channel && channelIcon(channel.type)}
-          <h2 className="font-bold">{channel?.name || "チャンネル"}</h2>
-          {channel?.topic && <span className="text-sm text-emerald-200/60 truncate hidden sm:inline">{channel.topic}</span>}
-          <div className="flex-1" />
-          {channel?.type === "text" && (
-            <>
-              <div className="relative">
-                <Search className="w-4 h-4 absolute left-2.5 top-2.5 text-emerald-200/50" />
-                <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="検索"
-                  className="bg-emerald-950 border border-emerald-900 rounded-lg pl-8 pr-3 py-1.5 text-sm outline-none focus:border-emerald-400 w-32 sm:w-44" />
-              </div>
-              <button onClick={() => setShowPins(!showPins)} title="ピン留め一覧"
-                className={`rounded-lg px-2.5 py-1.5 flex items-center gap-1 text-sm border ${showPins ? "bg-emerald-700 border-emerald-300" : "border-emerald-900 hover:border-emerald-500"}`}>
-                <Pin className="w-4 h-4" />ピン
+  let center = null;
+  if (view.type === "home") {
+    center = (
+      <>
+        <div className="sticky top-0 z-20 bg-black/65 backdrop-blur-md border-b border-zinc-800">
+          <div className="flex">
+            {[["recommend", "おすすめ"], ["following", "フォロー中"]].map(([key, label]) => (
+              <button key={key} onClick={() => setHomeTab(key)}
+                className="flex-1 py-4 hover:bg-white/[0.03] relative">
+                <span className={homeTab === key ? "font-extrabold" : "text-zinc-500 font-medium"}>{label}</span>
+                {homeTab === key && <span className="absolute bottom-0 left-1/2 -translate-x-1/2 w-14 h-1 rounded-full bg-emerald-400" />}
               </button>
-            </>
-          )}
-          <button className="xl:hidden rounded-lg px-2.5 py-1.5 border border-emerald-900 hover:border-emerald-500" aria-label="メンバー一覧"
-            onClick={() => setShowMembers(true)}><Users className="w-4 h-4" /></button>
-        </header>
-
-        {error && (
-          <div className="mx-3 mt-3 text-red-200 bg-red-950/70 border border-red-800 rounded-lg px-3 py-2 text-sm flex justify-between gap-2">
-            <span>{error}</span>
-            <button aria-label="閉じる" onClick={() => setError("")}><X className="w-4 h-4" /></button>
+            ))}
           </div>
-        )}
-        {notice && (
-          <div className="mx-3 mt-3 text-emerald-100 bg-emerald-800/70 border border-emerald-600 rounded-lg px-3 py-2 text-sm flex justify-between gap-2">
-            <span className="flex items-center gap-1.5"><Check className="w-4 h-4" />{notice}</span>
-            <button aria-label="閉じる" onClick={() => setNotice("")}><X className="w-4 h-4" /></button>
+        </div>
+        <div className="hidden sm:block">
+          <Composer me={user} profile={myProfile} />
+        </div>
+        {homePosts.length === 0
+          ? <Empty title={homeTab === "following" ? "まだ投稿がありません" : "タイムラインはまだ空です"}
+              sub={homeTab === "following" ? "気になる鉄道ファンをフォローすると、ここに投稿が表示されます。" : "最初の投稿をして、RailCordを出発させよう。" } />
+          : homePosts.map((p) => renderPost(p))}
+      </>
+    );
+  } else if (view.type === "search") {
+    center = (
+      <>
+        <Header title="検索" />
+        <div className="px-4 py-3 border-b border-zinc-800">
+          <div className="flex items-center gap-3 bg-zinc-900 rounded-full px-4 py-2.5 focus-within:ring-1 ring-emerald-400">
+            <Search className="w-5 h-5 text-zinc-500" />
+            <input value={searchQ} onChange={(e) => setSearchQ(e.target.value)} autoFocus
+              placeholder="検索" className="bg-transparent outline-none flex-1 placeholder:text-zinc-500" />
+            {searchQ && <button onClick={() => setSearchQ("")} aria-label="クリア"><X className="w-4 h-4" /></button>}
           </div>
-        )}
-
-        {!channel && <p className="p-6 text-emerald-200/70">チャンネルを読み込み中です。表示されない場合は、通信状態を確認して再読み込みしてください。</p>}
-        {channel?.type === "forum" && <ForumView channel={channel} user={user} profile={profile} setError={setError} />}
-        {channel?.type === "voice" && <VoiceView channel={channel} user={user} profile={profile} presence={presence} setError={setError} />}
-        {channel?.type === "text" && (
+        </div>
+        {!q && (
           <>
-            <div className="flex-1 overflow-y-auto py-3">
-              {showPins && <p className="px-4 pb-2 text-sm text-emerald-300 font-semibold">ピン留めされたメッセージ（{shownMessages.length}件）</p>}
-              {shownMessages.map((m) => (
-                <MessageItem key={m.id} message={m} user={user} usersById={usersById}
-                  onTogglePin={togglePin} onReact={react} onVote={vote} />
-              ))}
-              {!shownMessages.length && (
-                <p className="px-4 py-8 text-emerald-200/60">
-                  {search ? `「${search}」に一致するメッセージはありません。` : showPins ? "ピン留めされたメッセージはまだありません。" : "まだメッセージがありません。最初の一言をどうぞ。"}
-                </p>
-              )}
-              <div ref={bottomRef} />
-            </div>
-            {pendingImage && (
-              <div className="px-4 pb-1 flex items-center gap-2">
-                <img src={pendingImage} alt="添付予定の画像" className="h-16 rounded-lg border border-emerald-800" />
-                <button className="text-sm text-red-300 hover:underline" onClick={() => setPendingImage("")}>添付を取り消す</button>
-              </div>
-            )}
-            <form onSubmit={sendMessage} className="p-3 flex items-end gap-2">
-              <input ref={fileRef} type="file" accept="image/*" className="hidden"
-                onChange={(e) => { if (e.target.files?.[0]) attachFile(e.target.files[0]); e.target.value = ""; }} />
-              <button type="button" title="画像を添付" onClick={() => fileRef.current?.click()}
-                className="rounded-full w-10 h-10 shrink-0 bg-emerald-950 border border-emerald-800 hover:border-emerald-400 flex items-center justify-center">
-                <ImagePlus className="w-5 h-5" />
+            <h3 className="font-extrabold text-xl px-4 pt-4 pb-2">トレンド</h3>
+            {trends.length === 0 && <Empty title="トレンドはまだありません" sub="#鉄道 のようなハッシュタグ付き投稿が増えると表示されます。" />}
+            {trends.map(([tag, n]) => (
+              <button key={tag} onClick={() => setSearchQ(tag)} className="w-full text-left px-4 py-3 hover:bg-white/[0.03]">
+                <div className="text-zinc-500 text-[13px]">トレンド</div>
+                <div className="font-bold">{tag}</div>
+                <div className="text-zinc-500 text-[13px]">{n}件のポスト</div>
               </button>
-              <button type="button" title="投票を作成" onClick={() => setModal("poll")}
-                className="rounded-full w-10 h-10 shrink-0 bg-emerald-950 border border-emerald-800 hover:border-emerald-400 flex items-center justify-center">
-                <BarChart3 className="w-5 h-5" />
-              </button>
-              <textarea value={draft} onChange={(e) => setDraft(e.target.value)} rows={1}
-                placeholder={`#${channel.name} にメッセージ（**太字** / ||スポイラー|| / > 引用 / 画像貼り付け可）`}
-                onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); sendMessage(e); } }}
-                onPaste={(e) => {
-                  const item = [...(e.clipboardData?.items || [])].find((i) => i.type.startsWith("image/"));
-                  if (item) { e.preventDefault(); attachFile(item.getAsFile()); }
-                }}
-                className="flex-1 resize-none rounded-xl bg-emerald-950 border border-emerald-800 px-3 py-2.5 outline-none focus:border-emerald-400 placeholder:text-emerald-200/40 max-h-32" />
-              <button title="送信" className="rounded-full w-10 h-10 shrink-0 bg-emerald-600 hover:bg-emerald-500 flex items-center justify-center">
-                <Send className="w-5 h-5" />
-              </button>
-            </form>
+            ))}
           </>
         )}
-      </main>
-
-      {/* メンバーリスト */}
-      <aside className={`${showMembers ? "fixed inset-y-0 right-0 z-40 flex" : "hidden"} xl:static xl:flex w-56 shrink-0 flex-col bg-[#062018] border-l border-emerald-950`}>
-        <div className="px-4 py-3.5 border-b border-emerald-950 flex items-center justify-between">
-          <h2 className="font-bold text-sm">メンバー（{users.length}）</h2>
-          <button className="xl:hidden" aria-label="閉じる" onClick={() => setShowMembers(false)}><X className="w-5 h-5" /></button>
-        </div>
-        <div className="flex-1 overflow-y-auto p-2 space-y-0.5">
-          {sortedUsers.map((u) => {
-            const online = now - tsMillis(u.lastSeen) < 3 * 60 * 1000;
-            return (
-              <div key={u.id} className={`flex items-center gap-2.5 rounded-lg px-2 py-1.5 ${online ? "" : "opacity-50"}`}>
-                <span className="relative shrink-0">
-                  <Avatar name={u.displayName} photo={u.photoURL} size="w-8 h-8" />
-                  <span className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-[#062018] ${online ? "bg-emerald-400" : "bg-gray-500"}`} />
-                </span>
-                <span className="min-w-0">
-                  <span className="block truncate text-sm font-medium">{u.displayName || "名無し"}</span>
-                  <span className="block text-[11px] text-emerald-200/50">{online ? "オンライン" : "オフライン"}</span>
-                </span>
-                {u.role === "official" && <span className="ml-auto text-[10px] bg-amber-400 text-amber-950 font-bold rounded px-1.5 py-0.5 shrink-0">公式</span>}
-              </div>
-            );
-          })}
-          {!users.length && <p className="px-2 py-4 text-sm text-emerald-200/60">メンバーを読み込み中…</p>}
-        </div>
-      </aside>
-
-      {modal === "server" && (
-        <Modal title="サーバーを追加" onClose={() => setModal("")}>
-          <form onSubmit={createServer} className="space-y-3">
-            <input className={inputCls} placeholder="サーバー名" value={serverForm.name} onChange={(e) => setServerForm({ ...serverForm, name: e.target.value })} />
-            <input className={inputCls} placeholder="アイコン文字（絵文字1つなど）" maxLength={4} value={serverForm.icon} onChange={(e) => setServerForm({ ...serverForm, icon: e.target.value })} />
-            <button className={`${btnCls} w-full`}>作成する</button>
-          </form>
-        </Modal>
-      )}
-      {modal === "channel" && (
-        <Modal title="チャンネルを追加" onClose={() => setModal("")}>
-          <form onSubmit={createChannel} className="space-y-3">
-            <input className={inputCls} placeholder="チャンネル名" value={channelForm.name} onChange={(e) => setChannelForm({ ...channelForm, name: e.target.value })} />
-            <div className="grid grid-cols-3 gap-2">
-              {[["text", "テキスト"], ["forum", "フォーラム"], ["voice", "ボイス"]].map(([v, label]) => (
-                <button type="button" key={v} onClick={() => setChannelForm({ ...channelForm, type: v })}
-                  className={`rounded-lg border px-2 py-2 text-sm ${channelForm.type === v ? "bg-emerald-700 border-emerald-300" : "border-emerald-800 hover:border-emerald-500"}`}>{label}</button>
-              ))}
-            </div>
-            <button className={`${btnCls} w-full`}>作成する</button>
-          </form>
-        </Modal>
-      )}
-      {modal === "poll" && (
-        <Modal title="投票を作成" onClose={() => setModal("")}>
-          <form onSubmit={createPoll} className="space-y-3">
-            <input className={inputCls} placeholder="質問（例: 好きな車両は？）" value={pollForm.question}
-              onChange={(e) => setPollForm({ ...pollForm, question: e.target.value })} />
-            {pollForm.options.map((o, i) => (
-              <input key={i} className={inputCls} placeholder={`選択肢${i + 1}`} value={o}
-                onChange={(e) => { const options = [...pollForm.options]; options[i] = e.target.value; setPollForm({ ...pollForm, options }); }} />
+        {q && (
+          <>
+            {searchTags.length > 0 && <h3 className="font-extrabold text-lg px-4 pt-4 pb-1">ハッシュタグ</h3>}
+            {searchTags.map(([tag, n]) => (
+              <button key={tag} onClick={() => setSearchQ(tag)} className="w-full text-left px-4 py-2.5 hover:bg-white/[0.03]">
+                <span className="font-bold">{tag}</span> <span className="text-zinc-500 text-sm">{n}件</span>
+              </button>
             ))}
-            {pollForm.options.length < 6 && (
-              <button type="button" className="text-sm text-emerald-300 hover:underline"
-                onClick={() => setPollForm({ ...pollForm, options: [...pollForm.options, ""] })}>＋ 選択肢を追加</button>
-            )}
-            <button className={`${btnCls} w-full`}>投票を投稿する</button>
-          </form>
-        </Modal>
+            {searchUsers.length > 0 && <h3 className="font-extrabold text-lg px-4 pt-4 pb-1">ユーザー</h3>}
+            {searchUsers.map((u) => (
+              <UserRow key={u.id} user={u} me={user} profile={profile} onOpen={goProfile} onFollow={onFollow} />
+            ))}
+            <h3 className="font-extrabold text-lg px-4 pt-4 pb-1">ポスト</h3>
+            {searchPosts.length === 0
+              ? <Empty title={`「${searchQ}」の検索結果はありません`} sub="別のキーワードで検索してみてください。" />
+              : searchPosts.map((p) => renderPost(p))}
+          </>
+        )}
+      </>
+    );
+  } else if (view.type === "notifications") {
+    const label = { like: "あなたのポストをいいねしました", repost: "あなたのポストをリポストしました",
+      reply: "あなたのポストに返信しました", follow: "あなたをフォローしました", mention: "あなたにメンションしました" };
+    const icon = { like: <Heart className="w-7 h-7 text-pink-500 fill-pink-500" />,
+      repost: <Repeat2 className="w-7 h-7 text-emerald-400" />,
+      reply: <MessageCircle className="w-7 h-7 text-emerald-400" />,
+      follow: <User className="w-7 h-7 text-emerald-400" />,
+      mention: <Bell className="w-7 h-7 text-emerald-400" /> };
+    center = (
+      <>
+        <Header title="通知" />
+        {notifications.length === 0
+          ? <Empty title="まだ通知はありません" sub="いいねやフォローがあると、ここに表示されます。" />
+          : notifications.map((n) => {
+              const from = usersById[n.fromUid];
+              return (
+                <button key={n.id}
+                  onClick={() => n.postId ? goPost(n.postId) : goProfile(n.fromUid)}
+                  className={`w-full text-left px-4 py-3 border-b border-zinc-800 hover:bg-white/[0.02] flex gap-3 ${n.read ? "" : "bg-emerald-500/[0.04]"}`}>
+                  <div className="w-8 flex justify-end shrink-0">{icon[n.type] || icon.mention}</div>
+                  <div className="min-w-0">
+                    <Avatar user={from} size="w-8 h-8" text="text-sm" />
+                    <p className="mt-1 text-[15px]">
+                      <span className="font-bold">{from?.displayName || "名無し"}</span>
+                      <span className="text-zinc-400"> さんが{label[n.type] || "アクションしました"}</span>
+                      <span className="text-zinc-500"> · {relTime(n)}</span>
+                    </p>
+                    {n.text && <p className="text-zinc-500 truncate">{n.text}</p>}
+                  </div>
+                  {!n.read && <span className="ml-auto w-2.5 h-2.5 rounded-full bg-emerald-400 shrink-0 mt-2" />}
+                </button>
+              );
+            })}
+      </>
+    );
+  } else if (view.type === "bookmarks") {
+    center = (
+      <>
+        <Header title="ブックマーク" sub={`@${myProfile.handle || "railfan"}`} />
+        {bookmarkPosts.length === 0
+          ? <Empty title="ポストを保存しよう" sub="ブックマークした投稿は、ここでいつでも見返せます。" />
+          : bookmarkPosts.map((p) => renderPost(p))}
+      </>
+    );
+  } else if (view.type === "post") {
+    center = (
+      <>
+        <Header title="ポスト" onBack={() => setView({ type: "home" })} />
+        {!detailPost
+          ? <Empty title="投稿が見つかりません" sub="削除されたか、まだ読み込まれていない可能性があります。" />
+          : (
+            <>
+              {renderPost(detailPost, true)}
+              <Composer me={user} profile={myProfile} replyToId={detailPost.id}
+                placeholder="返信をポスト" compact
+                onPosted={(newId) => notify(detailPost.authorId, "reply", newId, "")} />
+              <div className="border-t border-zinc-800">
+                {detailReplies.length === 0
+                  ? <Empty title="まだ返信はありません" sub="最初の返信をしてみよう。" />
+                  : detailReplies.map((p) => renderPost(p))}
+              </div>
+            </>
+          )}
+      </>
+    );
+  } else if (view.type === "profile") {
+    center = (
+      <ProfileView uid={view.uid} me={user} profile={profile} users={users} usersById={usersById}
+        posts={posts} renderPost={renderPost} onBack={() => setView({ type: "home" })}
+        onFollow={onFollow} onEdit={() => setEditOpen(true)}
+        onMessage={(uid) => setView({ type: "messages", dmUid: uid })} />
+    );
+  } else if (view.type === "messages") {
+    center = (
+      <DmView me={user} profile={myProfile} users={users} usersById={usersById}
+        dmMessages={dmMessages} initialUid={view.dmUid || null}
+        onOpenProfile={goProfile} setError={setError} />
+    );
+  } else if (view.type === "spaces") {
+    center = (
+      <SpacesView me={user} profile={myProfile} users={users} tick={tick}
+        onOpenProfile={goProfile} setError={setError} />
+    );
+  }
+
+  return (
+    <div className="min-h-full bg-black text-white">
+      <div className="mx-auto max-w-[1265px] flex justify-center">
+        {/* 左ナビ */}
+        <header className="hidden sm:flex flex-col w-[72px] lg:w-[275px] shrink-0 h-screen sticky top-0 px-2 lg:px-4 py-1">
+          <button onClick={() => setView({ type: "home" })} aria-label="RailCordホーム"
+            className="w-12 h-12 rounded-full flex items-center justify-center hover:bg-emerald-500/10 self-center lg:self-start">
+            <TrainFront className="w-8 h-8 text-emerald-400" />
+          </button>
+          <nav className="mt-1 space-y-0.5">
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const active = isActive(item);
+              return (
+                <button key={item.type} onClick={() => navTo(item)}
+                  className="flex items-center gap-5 p-3 rounded-full hover:bg-white/10 w-fit lg:w-auto lg:pr-7">
+                  <span className="relative">
+                    <Icon className={`w-[26px] h-[26px] ${active ? "stroke-[2.6]" : ""}`} />
+                    {item.badge > 0 && (
+                      <span className="absolute -top-1.5 -right-2 bg-emerald-500 text-white text-[11px] font-bold rounded-full min-w-[18px] h-[18px] px-1 flex items-center justify-center">
+                        {item.badge > 99 ? "99+" : item.badge}
+                      </span>
+                    )}
+                  </span>
+                  <span className={`hidden lg:inline text-xl ${active ? "font-extrabold" : ""}`}>{item.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+          <button onClick={() => setComposeOpen(true)}
+            className="mt-4 bg-emerald-500 hover:bg-emerald-400 text-white font-bold rounded-full h-[52px] w-[52px] lg:w-[90%] self-center lg:self-start flex items-center justify-center text-lg shadow-lg shadow-emerald-500/20">
+            <Feather className="w-6 h-6 lg:hidden" />
+            <span className="hidden lg:inline">ポストする</span>
+          </button>
+          <div className="mt-auto mb-3">
+            <div className="flex items-center gap-3 p-3 rounded-full hover:bg-white/10">
+              <Avatar user={myProfile} />
+              <div className="hidden lg:block flex-1 min-w-0 text-left">
+                <div className="flex items-center gap-1 font-bold truncate">
+                  <span className="truncate">{myProfile.displayName || "名無し"}</span><OfficialBadge user={myProfile} />
+                </div>
+                <div className="text-zinc-500 text-sm truncate">@{myProfile.handle || "railfan"}</div>
+              </div>
+              <button onClick={() => logout()} aria-label="ログアウト" title="ログアウト"
+                className="hidden lg:block p-2 rounded-full text-zinc-400 hover:text-white hover:bg-white/10">
+                <LogOut className="w-5 h-5" /></button>
+            </div>
+            <button onClick={() => logout()} aria-label="ログアウト" title="ログアウト"
+              className="lg:hidden mx-auto mt-1 p-2.5 rounded-full text-zinc-400 hover:text-white hover:bg-white/10 flex">
+              <LogOut className="w-5 h-5" /></button>
+          </div>
+        </header>
+
+        {/* 中央カラム */}
+        <main className="w-full max-w-[600px] min-w-0 border-x border-zinc-800 min-h-screen pb-20 sm:pb-0">
+          {/* スマホ用トップバー */}
+          <div className="sm:hidden sticky top-0 z-30 bg-black/65 backdrop-blur-md flex items-center justify-between px-4 h-[53px] border-b border-zinc-800">
+            <button onClick={() => goProfile(user.uid)} aria-label="プロフィール"><Avatar user={myProfile} size="w-8 h-8" text="text-sm" /></button>
+            <TrainFront className="w-7 h-7 text-emerald-400" />
+            <button onClick={() => setView({ type: "spaces" })} aria-label="スペース" className="p-2"><AudioLines className="w-6 h-6" /></button>
+          </div>
+          {error && (
+            <div className="m-4 text-red-300 bg-red-950/60 border border-red-900 rounded-xl px-4 py-3 text-sm flex gap-2">
+              <span className="flex-1">{error}</span>
+              <button onClick={() => setError("")} aria-label="閉じる"><X className="w-4 h-4" /></button>
+            </div>
+          )}
+          {center}
+        </main>
+
+        {/* 右サイドバー */}
+        <aside className="hidden lg:block w-[350px] shrink-0 h-screen sticky top-0 overflow-y-auto px-6 py-3 space-y-4">
+          <div className="flex items-center gap-3 bg-zinc-900 rounded-full px-4 py-2.5 focus-within:ring-1 ring-emerald-400 focus-within:bg-black">
+            <Search className="w-5 h-5 text-zinc-500" />
+            <input value={view.type === "search" ? searchQ : ""} placeholder="検索"
+              onChange={(e) => { setSearchQ(e.target.value); setView({ type: "search" }); }}
+              className="bg-transparent outline-none flex-1 placeholder:text-zinc-500" />
+          </div>
+          <section className="bg-zinc-900/60 rounded-2xl pt-3 overflow-hidden">
+            <h3 className="font-extrabold text-xl px-4 pb-2">いまどうしてる？</h3>
+            {trends.length === 0 && <p className="px-4 pb-4 text-zinc-500 text-sm">ハッシュタグ付きの投稿が増えると、ここにトレンドが表示されます。</p>}
+            {trends.map(([tag, n]) => (
+              <button key={tag} onClick={() => goSearch(tag)} className="w-full text-left px-4 py-2.5 hover:bg-white/[0.03]">
+                <div className="text-zinc-500 text-[13px]">鉄道 · トレンド</div>
+                <div className="font-bold">{tag}</div>
+                <div className="text-zinc-500 text-[13px]">{n}件のポスト</div>
+              </button>
+            ))}
+            <div className="pb-2" />
+          </section>
+          <section className="bg-zinc-900/60 rounded-2xl pt-3 overflow-hidden">
+            <h3 className="font-extrabold text-xl px-4 pb-1">おすすめユーザー</h3>
+            {recommended.length === 0 && <p className="px-4 pb-4 text-zinc-500 text-sm">おすすめはまだありません。</p>}
+            {recommended.map((u) => (
+              <UserRow key={u.id} user={u} me={user} profile={profile} onOpen={goProfile} onFollow={onFollow} />
+            ))}
+            <div className="pb-2" />
+          </section>
+          <p className="text-zinc-600 text-[13px] px-2">RailCord — 鉄道ファンのSNS</p>
+        </aside>
+      </div>
+
+      {/* スマホ下部ナビ＋投稿ボタン */}
+      <button onClick={() => setComposeOpen(true)} aria-label="ポストする"
+        className="sm:hidden fixed bottom-20 right-4 z-40 w-14 h-14 rounded-full bg-emerald-500 hover:bg-emerald-400 flex items-center justify-center shadow-xl shadow-emerald-500/30">
+        <Feather className="w-6 h-6" />
+      </button>
+      <nav className="sm:hidden fixed bottom-0 inset-x-0 z-40 bg-black/85 backdrop-blur-md border-t border-zinc-800 flex justify-around py-2">
+        {navItems.filter((i) => ["home", "search", "notifications", "messages"].includes(i.type)).map((item) => {
+          const Icon = item.icon;
+          return (
+            <button key={item.type} onClick={() => navTo(item)} aria-label={item.label} className="relative p-2">
+              <Icon className={`w-7 h-7 ${isActive(item) ? "stroke-[2.6]" : ""}`} />
+              {item.badge > 0 && (
+                <span className="absolute top-0 right-0 bg-emerald-500 text-white text-[11px] font-bold rounded-full min-w-[18px] h-[18px] px-1 flex items-center justify-center">
+                  {item.badge > 99 ? "99+" : item.badge}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </nav>
+
+      {composeOpen && (
+        <div className="fixed inset-0 z-50 bg-emerald-950/30 flex items-start justify-center p-0 sm:p-4" onClick={() => setComposeOpen(false)}>
+          <div className="w-full max-w-[600px] bg-black sm:rounded-2xl border border-zinc-800 mt-0 sm:mt-12 p-2"
+            onClick={(e) => e.stopPropagation()}>
+            <button onClick={() => setComposeOpen(false)} aria-label="閉じる" className="p-2 rounded-full hover:bg-white/10">
+              <X className="w-5 h-5" /></button>
+            <Composer me={user} profile={myProfile} autoFocus onPosted={() => { setComposeOpen(false); setView({ type: "home" }); }} />
+          </div>
+        </div>
       )}
-      {modal === "name" && (
-        <Modal title="表示名を変更" onClose={() => setModal("")}>
-          <form onSubmit={changeName} className="space-y-3">
-            <input className={inputCls} placeholder="表示名" value={nameForm} onChange={(e) => setNameForm(e.target.value)} />
-            <button className={`${btnCls} w-full`}>変更する</button>
-          </form>
-        </Modal>
+      {editOpen && (
+        <EditProfileModal me={user} profile={myProfile} onClose={() => setEditOpen(false)}
+          onSaved={() => { setEditOpen(false); setToast("プロフィールを保存しました"); }} />
+      )}
+      {toast && (
+        <div className="fixed bottom-24 sm:bottom-8 left-1/2 -translate-x-1/2 z-50 bg-emerald-500 text-white font-medium rounded-xl px-5 py-3 shadow-xl">
+          {toast}
+        </div>
       )}
     </div>
+  );
+}
+
+function ProfileView({ uid, me, profile, users, usersById, posts, renderPost, onBack, onFollow, onEdit, onMessage }) {
+  const [tab, setTab] = useState("posts");
+  const target = usersById[uid] || (uid === me.uid ? profile : null);
+  if (!target) {
+    return (<><Header title="プロフィール" onBack={onBack} />
+      <Empty title="ユーザーが見つかりません" sub="まだ読み込まれていないか、存在しないユーザーです。" /></>);
+  }
+  const mine = posts.filter((p) => p.authorId === uid);
+  const tabPosts = tab === "posts" ? mine.filter((p) => !p.replyToId)
+    : tab === "replies" ? mine.filter((p) => p.replyToId)
+    : tab === "media" ? mine.filter((p) => p.imageDataUrl)
+    : posts.filter((p) => (p.likes || []).includes(uid));
+  const postCount = mine.filter((p) => !p.replyToId).length;
+  return (
+    <>
+      <Header title={target.displayName || "名無し"} sub={`${postCount}件のポスト`} onBack={onBack} />
+      <div className="h-[140px] sm:h-[200px] bg-gradient-to-r from-emerald-900 via-emerald-700 to-teal-600" />
+      <div className="px-4">
+        <div className="flex items-end justify-between -mt-10 sm:-mt-14">
+          <div className="rounded-full border-4 border-black">
+            <Avatar user={target} size="w-20 h-20 sm:w-32 sm:h-32" text="text-4xl" />
+          </div>
+          {uid === me.uid ? (
+            <button onClick={onEdit} className="border border-zinc-700 font-bold rounded-full px-4 py-1.5 hover:bg-white/10">
+              プロフィールを編集
+            </button>
+          ) : (
+            <div className="flex items-center gap-2">
+              <button onClick={() => onMessage(uid)} aria-label="メッセージ" title="メッセージ"
+                className="border border-zinc-700 rounded-full p-2 hover:bg-white/10"><Mail className="w-5 h-5" /></button>
+              <FollowButton me={me} profile={profile} target={target} onFollow={onFollow} />
+            </div>
+          )}
+        </div>
+        <div className="mt-2 flex items-center gap-1">
+          <h3 className="font-extrabold text-xl">{target.displayName || "名無し"}</h3>
+          <OfficialBadge user={target} />
+        </div>
+        <div className="text-zinc-500">@{target.handle || "railfan"}</div>
+        {target.bio && <p className="mt-3 whitespace-pre-wrap break-words">{target.bio}</p>}
+        <div className="flex items-center gap-1.5 text-zinc-500 text-sm mt-3">
+          <CalendarDays className="w-4 h-4" />
+          <span>{fmtDate(target.createdAt) ? `${fmtDate(target.createdAt)}からRailCordを利用しています` : "RailCordを利用しています"}</span>
+        </div>
+        <div className="flex gap-5 mt-3 text-sm">
+          <span><strong>{target.following?.length || 0}</strong> <span className="text-zinc-500">フォロー中</span></span>
+          <span><strong>{target.followers?.length || 0}</strong> <span className="text-zinc-500">フォロワー</span></span>
+        </div>
+      </div>
+      <div className="flex border-b border-zinc-800 mt-4">
+        {[["posts", "ポスト"], ["replies", "返信"], ["media", "メディア"], ["likes", "いいね"]].map(([key, label]) => (
+          <button key={key} onClick={() => setTab(key)} className="flex-1 py-3.5 hover:bg-white/[0.03] relative">
+            <span className={tab === key ? "font-extrabold" : "text-zinc-500 font-medium"}>{label}</span>
+            {tab === key && <span className="absolute bottom-0 left-1/2 -translate-x-1/2 w-14 h-1 rounded-full bg-emerald-400" />}
+          </button>
+        ))}
+      </div>
+      {tabPosts.length === 0
+        ? <Empty title="まだ何もありません" sub="投稿が増えると、ここに表示されます。" />
+        : tabPosts.map((p) => renderPost(p))}
+    </>
+  );
+}
+
+function EditProfileModal({ me, profile, onClose, onSaved }) {
+  const [name, setName] = useState(profile.displayName || "");
+  const [handle, setHandle] = useState(profile.handle || "");
+  const [bio, setBio] = useState(profile.bio || "");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  async function save() {
+    const h = handle.trim().toLowerCase();
+    if (!name.trim()) { setError("表示名を入力してください。"); return; }
+    if (!/^[a-z0-9_]{1,15}$/.test(h)) { setError("ハンドルは英数字と_（アンダーバー）で15文字以内にしてください。"); return; }
+    setBusy(true); setError("");
+    try {
+      if (h !== (profile.handle || "")) {
+        const snap = await getDocs(query(collection(db, "users"), where("handle", "==", h)));
+        if (snap.docs.some((d) => d.id !== me.uid)) {
+          setError("このハンドルは既に使われています。別のハンドルにしてください。");
+          setBusy(false); return;
+        }
+      }
+      await updateDoc(doc(db, "users", me.uid), {
+        displayName: name.trim(), handle: h, bio: bio.trim().slice(0, 160),
+      });
+      if (auth.currentUser) updateProfile(auth.currentUser, { displayName: name.trim() }).catch(() => {});
+      onSaved();
+    } catch (e) { setError(`保存に失敗しました: ${e.message}`); }
+    finally { setBusy(false); }
+  }
+  const inputCls = "w-full bg-black border border-zinc-700 rounded-md px-3 py-3 outline-none focus:border-emerald-400 placeholder:text-zinc-500";
+  return (
+    <div className="fixed inset-0 z-50 bg-emerald-950/30 flex items-start justify-center sm:p-4" onClick={onClose}>
+      <div className="w-full max-w-[600px] bg-black sm:rounded-2xl border border-zinc-800 sm:mt-12 max-h-[95vh] overflow-y-auto"
+        onClick={(e) => e.stopPropagation()}>
+        <div className="flex items-center gap-6 px-4 h-[53px]">
+          <button onClick={onClose} aria-label="閉じる" className="p-2 -ml-2 rounded-full hover:bg-white/10"><X className="w-5 h-5" /></button>
+          <h3 className="font-extrabold text-xl flex-1">プロフィールを編集</h3>
+          <button disabled={busy} onClick={save}
+            className="bg-white text-black font-bold rounded-full px-4 py-1.5 disabled:opacity-50">
+            {busy ? "保存中…" : "保存"}
+          </button>
+        </div>
+        <div className="h-[120px] bg-gradient-to-r from-emerald-900 via-emerald-700 to-teal-600" />
+        <div className="px-4 pb-6">
+          <div className="-mt-10 mb-4"><div className="rounded-full border-4 border-black w-fit">
+            <Avatar user={profile} size="w-20 h-20" text="text-3xl" /></div></div>
+          <div className="space-y-4">
+            <label className="block">
+              <span className="text-zinc-500 text-sm">名前</span>
+              <input className={inputCls} value={name} maxLength={50} onChange={(e) => setName(e.target.value)} />
+            </label>
+            <label className="block">
+              <span className="text-zinc-500 text-sm">ハンドル（@なし、英数字と_）</span>
+              <input className={inputCls} value={handle} maxLength={15} onChange={(e) => setHandle(e.target.value)} />
+            </label>
+            <label className="block">
+              <span className="text-zinc-500 text-sm">自己紹介（160文字まで）</span>
+              <textarea className={`${inputCls} resize-none`} rows={3} value={bio} maxLength={160}
+                placeholder="好きな路線・車両を書いてみよう" onChange={(e) => setBio(e.target.value)} />
+            </label>
+            {error && <p className="text-red-300 bg-red-950/60 border border-red-900 rounded-lg px-3 py-2 text-sm">{error}</p>}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function DmView({ me, profile, users, usersById, dmMessages, initialUid, onOpenProfile, setError }) {
+  const [selected, setSelected] = useState(initialUid);
+  const [draft, setDraft] = useState("");
+  const [busy, setBusy] = useState(false);
+  const bottomRef = useRef(null);
+  useEffect(() => { if (initialUid) setSelected(initialUid); }, [initialUid]);
+
+  const conversations = useMemo(() => {
+    const map = {};
+    for (const m of dmMessages) {
+      const other = (m.participants || []).find((x) => x !== me.uid);
+      if (!other) continue;
+      if (!map[other] || (tsMillis(m.createdAt) || m.clientCreatedAt || 0) >
+          (tsMillis(map[other].createdAt) || map[other].clientCreatedAt || 0)) map[other] = m;
+    }
+    return Object.entries(map)
+      .map(([uid, last]) => ({ uid, last }))
+      .sort((a, b) => (tsMillis(b.last.createdAt) || b.last.clientCreatedAt || 0) -
+                       (tsMillis(a.last.createdAt) || a.last.clientCreatedAt || 0));
+  }, [dmMessages, me.uid]);
+  const thread = selected
+    ? dmMessages.filter((m) => (m.participants || []).includes(selected))
+    : [];
+  useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: "smooth" }); }, [thread.length, selected]);
+
+  async function send() {
+    const text = draft.trim();
+    if (!text || !selected || busy) return;
+    setBusy(true);
+    const participants = [me.uid, selected].sort();
+    const conversationId = participants.join("_");
+    try {
+      await setDoc(doc(db, "dmConversations", conversationId), {
+        participants, lastMessage: text.slice(0, 100),
+        updatedAt: serverTimestamp(), clientUpdatedAt: Date.now(),
+      }, { merge: true });
+      await addDoc(collection(db, "dmMessages"), {
+        conversationId, participants, senderId: me.uid, text,
+        createdAt: serverTimestamp(), clientCreatedAt: Date.now(),
+      });
+      setDraft("");
+    } catch (e) { setError(`メッセージの送信に失敗しました: ${e.message}`); }
+    finally { setBusy(false); }
+  }
+
+  if (!selected) {
+    const others = users.filter((u) => u.id !== me.uid);
+    return (
+      <>
+        <Header title="メッセージ" />
+        {conversations.length > 0 && <h3 className="font-extrabold text-lg px-4 pt-4 pb-1">会話</h3>}
+        {conversations.map(({ uid, last }) => {
+          const u = usersById[uid];
+          return (
+            <button key={uid} onClick={() => setSelected(uid)}
+              className="w-full flex items-center gap-3 px-4 py-3 hover:bg-white/[0.03] text-left">
+              <Avatar user={u} />
+              <div className="flex-1 min-w-0">
+                <div className="flex items-center gap-1">
+                  <span className="font-bold truncate">{u?.displayName || "名無し"}</span><OfficialBadge user={u} />
+                  <span className="text-zinc-500 text-sm truncate">@{u?.handle || "railfan"} · {relTime(last)}</span>
+                </div>
+                <div className="text-zinc-500 truncate text-[15px]">
+                  {last.senderId === me.uid ? "あなた: " : ""}{last.text}
+                </div>
+              </div>
+            </button>
+          );
+        })}
+        <h3 className="font-extrabold text-lg px-4 pt-5 pb-1">新しいメッセージ</h3>
+        {others.length === 0
+          ? <Empty title="まだ他のユーザーはいません" sub="友達が参加したら、ここからメッセージを送れます。" />
+          : others.map((u) => (
+              <button key={u.id} onClick={() => setSelected(u.id)}
+                className="w-full flex items-center gap-3 px-4 py-3 hover:bg-white/[0.03] text-left">
+                <Avatar user={u} />
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1 font-bold truncate">
+                    <span className="truncate">{u.displayName || "名無し"}</span><OfficialBadge user={u} />
+                  </div>
+                  <div className="text-zinc-500 text-sm truncate">@{u.handle || "railfan"}</div>
+                </div>
+              </button>
+            ))}
+      </>
+    );
+  }
+  const other = usersById[selected];
+  return (
+    <div className="flex flex-col min-h-[calc(100vh-53px)] sm:min-h-screen">
+      <Header title={other?.displayName || "名無し"} sub={`@${other?.handle || "railfan"}`}
+        onBack={() => setSelected(null)} />
+      <button onClick={() => onOpenProfile(selected)} className="flex flex-col items-center py-6 px-4 hover:bg-white/[0.02] border-b border-zinc-800">
+        <Avatar user={other} size="w-16 h-16" text="text-2xl" />
+        <span className="font-extrabold mt-2 flex items-center gap-1">{other?.displayName || "名無し"}<OfficialBadge user={other} /></span>
+        <span className="text-zinc-500 text-sm">@{other?.handle || "railfan"}</span>
+        {other?.bio && <span className="text-sm mt-1">{other.bio}</span>}
+      </button>
+      <div className="flex-1 px-4 py-4 space-y-1.5">
+        {thread.length === 0 && <Empty title="会話を始めよう" sub="最初のメッセージを送ってみてください。" />}
+        {thread.map((m) => {
+          const mine = m.senderId === me.uid;
+          return (
+            <div key={m.id} className={`flex ${mine ? "justify-end" : "justify-start"}`}>
+              <div className={`max-w-[75%] px-4 py-2.5 text-[15px] whitespace-pre-wrap break-words ${
+                mine ? "bg-emerald-500 text-white rounded-3xl rounded-br-md"
+                     : "bg-zinc-800 text-white rounded-3xl rounded-bl-md"}`}>
+                {m.text}
+                <div className={`text-[11px] mt-1 ${mine ? "text-emerald-100/80" : "text-zinc-500"}`}>{relTime(m)}</div>
+              </div>
+            </div>
+          );
+        })}
+        <div ref={bottomRef} />
+      </div>
+      <div className="sticky bottom-16 sm:bottom-0 bg-black border-t border-zinc-800 p-3">
+        <div className="flex items-center gap-2 bg-zinc-900 rounded-full px-4 py-1">
+          <input value={draft} onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) send(); }}
+            placeholder="新しいメッセージを作成" className="flex-1 bg-transparent outline-none py-2 placeholder:text-zinc-500" />
+          <button disabled={!draft.trim() || busy} onClick={send} aria-label="送信"
+            className="p-2 rounded-full text-emerald-400 hover:bg-emerald-500/10 disabled:opacity-40">
+            <Send className="w-5 h-5" /></button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function SpacesView({ me, profile, users, tick, onOpenProfile, setError }) {
+  const [joined, setJoined] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const present = users.filter((u) =>
+    u.inSpace && (tsMillis(u.lastSeen) > tick - 3 * 60000 || u.id === me.uid && joined));
+  async function toggleJoin() {
+    setBusy(true);
+    try {
+      await updateDoc(doc(db, "users", me.uid), {
+        inSpace: !joined, lastSeen: serverTimestamp(),
+      });
+      setJoined(!joined);
+    } catch (e) { setError(`スペースへの参加に失敗しました: ${e.message}`); }
+    finally { setBusy(false); }
+  }
+  useEffect(() => () => {
+    // 画面を離れたら入室表示を消す（ベストエフォート）
+    updateDoc(doc(db, "users", me.uid), { inSpace: false }).catch(() => {});
+  }, [me.uid]);
+  return (
+    <>
+      <Header title="スペース" sub="鉄道サウンドボード" />
+      <div className="px-4 py-5">
+        <div className="rounded-3xl bg-gradient-to-br from-emerald-800 via-emerald-900 to-black border border-emerald-800 p-5">
+          <div className="flex items-center gap-2 text-emerald-300 font-bold">
+            <AudioLines className="w-5 h-5" /> RailCordスペース
+          </div>
+          <h3 className="text-2xl font-extrabold mt-2">鉄道の音で集まろう</h3>
+          <p className="text-zinc-300 text-sm mt-2 leading-relaxed">
+            発車メロディやジョイント音を鳴らして楽しむ場所です。
+            実際の音声通話ではありません。音は自分の端末だけで再生されます。
+          </p>
+          <button disabled={busy} onClick={toggleJoin}
+            className={`mt-4 font-bold rounded-full px-6 py-2.5 disabled:opacity-50 ${
+              joined ? "bg-white text-black hover:bg-zinc-200" : "bg-emerald-500 text-white hover:bg-emerald-400"}`}>
+            {busy ? "処理中…" : joined ? "スペースを離れる" : "スペースに参加"}
+          </button>
+        </div>
+
+        <h3 className="font-extrabold text-lg mt-7 mb-2">参加中（{present.length}人）</h3>
+        {present.length === 0
+          ? <p className="text-zinc-500 text-sm">まだ誰も参加していません。最初の一人になろう。</p>
+          : (
+            <div className="grid grid-cols-4 sm:grid-cols-5 gap-4">
+              {present.map((u) => (
+                <button key={u.id} onClick={() => onOpenProfile(u.id)} className="flex flex-col items-center gap-1.5">
+                  <span className="rounded-full ring-2 ring-emerald-400 ring-offset-2 ring-offset-black">
+                    <Avatar user={u} size="w-14 h-14" text="text-xl" />
+                  </span>
+                  <span className="text-[13px] font-bold truncate w-full text-center">{u.displayName || "名無し"}</span>
+                  <span className="text-zinc-500 text-[12px] truncate w-full text-center">@{u.handle || "railfan"}</span>
+                </button>
+              ))}
+            </div>
+          )}
+
+        <h3 className="font-extrabold text-lg mt-8 mb-3">鉄道サウンドボード</h3>
+        <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+          {SOUNDS.map((s) => (
+            <button key={s.id} onClick={() => { try { s.play(); } catch { setError("音を再生できませんでした。ブラウザの設定を確認してください。"); } }}
+              className="border border-zinc-800 hover:border-emerald-500 hover:bg-emerald-500/10 rounded-2xl py-5 px-3 font-bold transition-colors">
+              <span className="text-2xl block mb-1.5">{s.emoji}</span>{s.label}
+            </button>
+          ))}
+        </div>
+        <p className="text-zinc-500 text-sm mt-5 leading-relaxed">
+          音量に注意してください。スペースを離れるか別の画面に移ると、参加中表示は消えます。
+        </p>
+      </div>
+    </>
   );
 }
