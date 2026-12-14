@@ -8,7 +8,7 @@ import { updateProfile } from "firebase/auth";
 import {
   Home, Search, Bell, Mail, Bookmark, User, AudioLines, LogOut, TrainFront,
   ImagePlus, BarChart3, X, Heart, Repeat2, MessageCircle, Share, BadgeCheck,
-  ArrowLeft, MoreHorizontal, Trash2, Send, Check, CalendarDays, Feather,
+  ArrowLeft, MoreHorizontal, Trash2, Send, Check, CalendarDays, Feather, Camera,
 } from "lucide-react";
 import {
   db, auth, loginWithGoogle, registerWithEmail, loginWithEmail, logout, watchAuth,
@@ -118,6 +118,42 @@ function compressImage(file) {
   });
 }
 
+// ---- プロフィール画像を中央クロップ＋縮小・圧縮して data URL にする ----
+function compressCroppedImage(file, { width, height, maxLength, label }) {
+  return new Promise((resolve, reject) => {
+    if (!file || !file.type.startsWith("image/")) { reject(new Error("画像ファイルを選んでください。")); return; }
+    if (file.size > 20 * 1024 * 1024) { reject(new Error(`${label}の画像が大きすぎます。20MB以下の画像を選んでください。`)); return; }
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      if (!img.width || !img.height) { reject(new Error("画像を読み込めませんでした。")); return; }
+      // 目標アスペクト比に合わせて中央を切り取る
+      const targetRatio = width / height;
+      const srcRatio = img.width / img.height;
+      let sw = img.width, sh = img.height, sx = 0, sy = 0;
+      if (srcRatio > targetRatio) { sw = Math.round(img.height * targetRatio); sx = Math.round((img.width - sw) / 2); }
+      else { sh = Math.round(img.width / targetRatio); sy = Math.round((img.height - sh) / 2); }
+      const canvas = document.createElement("canvas");
+      canvas.width = width; canvas.height = height;
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle = "#000"; ctx.fillRect(0, 0, width, height);
+      ctx.drawImage(img, sx, sy, sw, sh, 0, 0, width, height);
+      for (const q of [0.82, 0.72, 0.6, 0.48, 0.36]) {
+        const data = canvas.toDataURL("image/jpeg", q);
+        if (data.length <= maxLength) { resolve(data); return; }
+      }
+      reject(new Error(`${label}の画像が大きすぎます。もっと小さい画像を選んでください。`));
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("画像を読み込めませんでした。")); };
+    img.src = url;
+  });
+}
+const compressAvatarImage = (file) =>
+  compressCroppedImage(file, { width: 400, height: 400, maxLength: 200000, label: "アイコン" });
+const compressBannerImage = (file) =>
+  compressCroppedImage(file, { width: 1500, height: 500, maxLength: 600000, label: "バナー" });
+
 // ---- 鉄道サウンドボード（Web Audio API 合成） ----
 let audioCtx = null;
 function ac() {
@@ -187,7 +223,7 @@ function LoginScreen() {
         await updateProfile(cred.user, { displayName: name.trim() });
         const handle = await uniqueHandle(email.trim().split("@")[0], cred.user.uid);
         await setDoc(doc(db, "users", cred.user.uid), {
-          displayName: name.trim(), handle, bio: "", photoURL: "", role: "member",
+          displayName: name.trim(), handle, bio: "", photoURL: "", bannerURL: "", role: "member",
           followers: [], following: [], bookmarks: [],
           lastSeen: serverTimestamp(), createdAt: serverTimestamp(),
         }, { merge: true });
@@ -523,6 +559,7 @@ export default function App() {
   const [error, setError] = useState("");
   const [toast, setToast] = useState("");
   const [composeOpen, setComposeOpen] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
   const [tick, setTick] = useState(Date.now());
 
@@ -531,6 +568,12 @@ export default function App() {
     const t = setInterval(() => setTick(Date.now()), 60000);
     return () => clearInterval(t);
   }, []);
+  useEffect(() => { setDrawerOpen(false); }, [view]);
+  async function confirmLogout() {
+    if (!window.confirm("ログアウトしますか？")) return;
+    setDrawerOpen(false);
+    try { await logout(); } catch (e) { setError(`ログアウトに失敗しました: ${e.message}`); }
+  }
   useEffect(() => {
     if (!toast) return;
     const t = setTimeout(() => setToast(""), 2600);
@@ -549,7 +592,7 @@ export default function App() {
           const handle = await uniqueHandle(user.email?.split("@")[0] || user.uid.slice(0, 8), user.uid);
           await setDoc(ref, {
             displayName: user.displayName || (user.email ? user.email.split("@")[0] : "名無し"),
-            handle, bio: "", photoURL: user.photoURL || "", role: "member",
+            handle, bio: "", photoURL: user.photoURL || "", bannerURL: "", role: "member",
             followers: [], following: [], bookmarks: [],
             lastSeen: serverTimestamp(), createdAt: serverTimestamp(),
           });
@@ -562,7 +605,7 @@ export default function App() {
           if (!Array.isArray(d.following)) patch.following = [];
           if (!Array.isArray(d.bookmarks)) patch.bookmarks = [];
           if (!d.displayName && user.displayName) patch.displayName = user.displayName;
-          if (!d.photoURL && user.photoURL) patch.photoURL = user.photoURL;
+          if (d.photoURL === undefined && user.photoURL) patch.photoURL = user.photoURL;
           // role は既存値を絶対に上書きしない
           await updateDoc(ref, patch).catch(() => {});
         }
@@ -911,7 +954,7 @@ export default function App() {
     center = (
       <ProfileView uid={view.uid} me={user} profile={profile} users={users} usersById={usersById}
         posts={posts} renderPost={renderPost} onBack={() => setView({ type: "home" })}
-        onFollow={onFollow} onEdit={() => setEditOpen(true)}
+        onFollow={onFollow} onEdit={() => setEditOpen(true)} onLogout={confirmLogout}
         onMessage={(uid) => setView({ type: "messages", dmUid: uid })} />
     );
   } else if (view.type === "messages") {
@@ -961,7 +1004,7 @@ export default function App() {
             <Feather className="w-6 h-6 lg:hidden" />
             <span className="hidden lg:inline">ポストする</span>
           </button>
-          <div className="mt-auto mb-3">
+          <div className="mt-6 mb-3">
             <div className="flex items-center gap-3 p-3 rounded-full hover:bg-white/10">
               <Avatar user={myProfile} />
               <div className="hidden lg:block flex-1 min-w-0 text-left">
@@ -970,11 +1013,11 @@ export default function App() {
                 </div>
                 <div className="text-zinc-500 text-sm truncate">@{myProfile.handle || "railfan"}</div>
               </div>
-              <button onClick={() => logout()} aria-label="ログアウト" title="ログアウト"
+              <button onClick={confirmLogout} aria-label="ログアウト" title="ログアウト"
                 className="hidden lg:block p-2 rounded-full text-zinc-400 hover:text-white hover:bg-white/10">
                 <LogOut className="w-5 h-5" /></button>
             </div>
-            <button onClick={() => logout()} aria-label="ログアウト" title="ログアウト"
+            <button onClick={confirmLogout} aria-label="ログアウト" title="ログアウト"
               className="lg:hidden mx-auto mt-1 p-2.5 rounded-full text-zinc-400 hover:text-white hover:bg-white/10 flex">
               <LogOut className="w-5 h-5" /></button>
           </div>
@@ -984,7 +1027,7 @@ export default function App() {
         <main className="w-full max-w-[600px] min-w-0 border-x border-zinc-800 min-h-screen pb-20 sm:pb-0">
           {/* スマホ用トップバー */}
           <div className="sm:hidden sticky top-0 z-30 bg-black/65 backdrop-blur-md flex items-center justify-between px-4 h-[53px] border-b border-zinc-800">
-            <button onClick={() => goProfile(user.uid)} aria-label="プロフィール"><Avatar user={myProfile} size="w-8 h-8" text="text-sm" /></button>
+            <button onClick={() => setDrawerOpen(true)} aria-label="メニューを開く"><Avatar user={myProfile} size="w-8 h-8" text="text-sm" /></button>
             <TrainFront className="w-7 h-7 text-emerald-400" />
             <button onClick={() => setView({ type: "spaces" })} aria-label="スペース" className="p-2"><AudioLines className="w-6 h-6" /></button>
           </div>
@@ -1050,6 +1093,54 @@ export default function App() {
         })}
       </nav>
 
+      {/* スマホ用ドロワー（トップバーのアバターから開く） */}
+      {drawerOpen && (
+        <div className="sm:hidden fixed inset-0 z-50">
+          <button aria-label="メニューを閉じる" onClick={() => setDrawerOpen(false)}
+            className="absolute inset-0 bg-black/60 w-full h-full cursor-default" />
+          <div className="absolute inset-y-0 left-0 w-[280px] max-w-[85vw] bg-black border-r border-zinc-800 flex flex-col overflow-y-auto">
+            <div className="flex items-start justify-between px-4 pt-4">
+              <button onClick={() => { setDrawerOpen(false); goProfile(user.uid); }} aria-label="プロフィール">
+                <Avatar user={myProfile} size="w-12 h-12" text="text-lg" />
+              </button>
+              <button onClick={() => setDrawerOpen(false)} aria-label="閉じる"
+                className="p-2 -mr-2 rounded-full hover:bg-white/10"><X className="w-5 h-5" /></button>
+            </div>
+            <div className="px-4 mt-2">
+              <div className="flex items-center gap-1 font-extrabold text-lg min-w-0">
+                <span className="truncate">{myProfile.displayName || "名無し"}</span><OfficialBadge user={myProfile} />
+              </div>
+              <div className="text-zinc-500 text-sm">@{myProfile.handle || "railfan"}</div>
+              <div className="flex gap-4 mt-3 text-sm">
+                <span><strong>{myProfile.following?.length || 0}</strong> <span className="text-zinc-500">フォロー中</span></span>
+                <span><strong>{myProfile.followers?.length || 0}</strong> <span className="text-zinc-500">フォロワー</span></span>
+              </div>
+            </div>
+            <nav className="mt-4 border-t border-zinc-800 py-2">
+              {[
+                { label: "プロフィール", icon: User, go: () => goProfile(user.uid) },
+                { label: "ブックマーク", icon: Bookmark, go: () => setView({ type: "bookmarks" }) },
+                { label: "スペース", icon: AudioLines, go: () => setView({ type: "spaces" }) },
+              ].map((item) => {
+                const Icon = item.icon;
+                return (
+                  <button key={item.label} onClick={() => { setDrawerOpen(false); item.go(); }}
+                    className="w-full flex items-center gap-5 px-4 py-3.5 text-lg font-bold hover:bg-white/[0.04] text-left">
+                    <Icon className="w-6 h-6" />{item.label}
+                  </button>
+                );
+              })}
+            </nav>
+            <div className="border-t border-zinc-800 py-2">
+              <button onClick={confirmLogout}
+                className="w-full flex items-center gap-5 px-4 py-3.5 text-lg font-bold text-red-400 hover:bg-red-500/10 text-left">
+                <LogOut className="w-6 h-6" />ログアウト
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {composeOpen && (
         <div className="fixed inset-0 z-50 bg-emerald-950/30 flex items-start justify-center p-0 sm:p-4" onClick={() => setComposeOpen(false)}>
           <div className="w-full max-w-[600px] bg-black sm:rounded-2xl border border-zinc-800 mt-0 sm:mt-12 p-2"
@@ -1073,7 +1164,7 @@ export default function App() {
   );
 }
 
-function ProfileView({ uid, me, profile, users, usersById, posts, renderPost, onBack, onFollow, onEdit, onMessage }) {
+function ProfileView({ uid, me, profile, users, usersById, posts, renderPost, onBack, onFollow, onEdit, onMessage, onLogout }) {
   const [tab, setTab] = useState("posts");
   const target = usersById[uid] || (uid === me.uid ? profile : null);
   if (!target) {
@@ -1089,16 +1180,26 @@ function ProfileView({ uid, me, profile, users, usersById, posts, renderPost, on
   return (
     <>
       <Header title={target.displayName || "名無し"} sub={`${postCount}件のポスト`} onBack={onBack} />
-      <div className="h-[140px] sm:h-[200px] bg-gradient-to-r from-emerald-900 via-emerald-700 to-teal-600" />
+      <div className="relative h-[140px] sm:h-[200px] bg-gradient-to-r from-emerald-900 via-emerald-700 to-teal-600 overflow-hidden">
+        {target.bannerURL && (
+          <img src={target.bannerURL} alt="" className="absolute inset-0 w-full h-full object-cover" />
+        )}
+      </div>
       <div className="px-4">
         <div className="flex items-end justify-between -mt-10 sm:-mt-14">
           <div className="rounded-full border-4 border-black">
             <Avatar user={target} size="w-20 h-20 sm:w-32 sm:h-32" text="text-4xl" />
           </div>
           {uid === me.uid ? (
-            <button onClick={onEdit} className="border border-zinc-700 font-bold rounded-full px-4 py-1.5 hover:bg-white/10">
-              プロフィールを編集
-            </button>
+            <div className="flex items-center gap-1.5 sm:gap-2">
+              <button onClick={onEdit} className="border border-zinc-700 font-bold rounded-full px-2.5 sm:px-4 py-1.5 text-[13px] sm:text-base hover:bg-white/10 whitespace-nowrap">
+                プロフィールを編集
+              </button>
+              <button onClick={onLogout} aria-label="ログアウト" title="ログアウト"
+                className="border border-zinc-700 font-bold rounded-full px-2.5 sm:px-4 py-1.5 text-[13px] sm:text-base text-red-400 hover:bg-red-500/10 flex items-center gap-1.5 whitespace-nowrap">
+                <LogOut className="w-4 h-4" />ログアウト
+              </button>
+            </div>
           ) : (
             <div className="flex items-center gap-2">
               <button onClick={() => onMessage(uid)} aria-label="メッセージ" title="メッセージ"
@@ -1141,8 +1242,22 @@ function EditProfileModal({ me, profile, onClose, onSaved }) {
   const [name, setName] = useState(profile.displayName || "");
   const [handle, setHandle] = useState(profile.handle || "");
   const [bio, setBio] = useState(profile.bio || "");
+  const [photo, setPhoto] = useState(profile.photoURL || "");
+  const [banner, setBanner] = useState(profile.bannerURL || "");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [imageBusy, setImageBusy] = useState(""); // "avatar" | "banner" | ""
+  const avatarFileRef = useRef(null);
+  const bannerFileRef = useRef(null);
+  async function pickProfileImage(file, kind) {
+    if (!file) return;
+    setError(""); setImageBusy(kind);
+    try {
+      if (kind === "avatar") setPhoto(await compressAvatarImage(file));
+      else setBanner(await compressBannerImage(file));
+    } catch (e) { setError(e.message); }
+    finally { setImageBusy(""); }
+  }
   async function save() {
     const h = handle.trim().toLowerCase();
     if (!name.trim()) { setError("表示名を入力してください。"); return; }
@@ -1158,6 +1273,7 @@ function EditProfileModal({ me, profile, onClose, onSaved }) {
       }
       await updateDoc(doc(db, "users", me.uid), {
         displayName: name.trim(), handle: h, bio: bio.trim().slice(0, 160),
+        photoURL: photo, bannerURL: banner,
       });
       if (auth.currentUser) updateProfile(auth.currentUser, { displayName: name.trim() }).catch(() => {});
       onSaved();
@@ -1172,15 +1288,49 @@ function EditProfileModal({ me, profile, onClose, onSaved }) {
         <div className="flex items-center gap-6 px-4 h-[53px]">
           <button onClick={onClose} aria-label="閉じる" className="p-2 -ml-2 rounded-full hover:bg-white/10"><X className="w-5 h-5" /></button>
           <h3 className="font-extrabold text-xl flex-1">プロフィールを編集</h3>
-          <button disabled={busy} onClick={save}
+          <button disabled={busy || !!imageBusy} onClick={save}
             className="bg-white text-black font-bold rounded-full px-4 py-1.5 disabled:opacity-50">
-            {busy ? "保存中…" : "保存"}
+            {busy ? "保存中…" : imageBusy ? "画像処理中…" : "保存"}
           </button>
         </div>
-        <div className="h-[120px] bg-gradient-to-r from-emerald-900 via-emerald-700 to-teal-600" />
+        <div className="relative h-[120px] bg-gradient-to-r from-emerald-900 via-emerald-700 to-teal-600 overflow-hidden">
+          {banner && <img src={banner} alt="" className="absolute inset-0 w-full h-full object-cover" />}
+          <div className="absolute inset-0 bg-black/30 flex items-center justify-center gap-3">
+            <button type="button" disabled={!!imageBusy} onClick={() => bannerFileRef.current?.click()}
+              aria-label="バナー画像を変更" title="バナー画像を変更"
+              className="p-2.5 rounded-full bg-black/60 hover:bg-black/80 disabled:opacity-50">
+              <Camera className="w-5 h-5" /></button>
+            {banner && (
+              <button type="button" disabled={!!imageBusy} onClick={() => setBanner("")}
+                aria-label="バナー画像を削除" title="バナー画像を削除"
+                className="p-2.5 rounded-full bg-black/60 hover:bg-black/80 disabled:opacity-50">
+                <X className="w-5 h-5" /></button>
+            )}
+          </div>
+          <input ref={bannerFileRef} type="file" accept="image/*" className="hidden"
+            onChange={(e) => { pickProfileImage(e.target.files?.[0], "banner"); e.target.value = ""; }} />
+        </div>
         <div className="px-4 pb-6">
-          <div className="-mt-10 mb-4"><div className="rounded-full border-4 border-black w-fit">
-            <Avatar user={profile} size="w-20 h-20" text="text-3xl" /></div></div>
+          <div className="-mt-10 mb-4 flex items-end gap-3">
+            <div className="relative rounded-full border-4 border-black w-fit">
+              <Avatar user={{ ...profile, photoURL: photo }} size="w-20 h-20" text="text-3xl" />
+              <button type="button" disabled={!!imageBusy} onClick={() => avatarFileRef.current?.click()}
+                aria-label="アイコン画像を変更" title="アイコン画像を変更"
+                className="absolute inset-0 rounded-full bg-black/40 hover:bg-black/55 flex items-center justify-center disabled:opacity-50">
+                <Camera className="w-6 h-6" /></button>
+              <input ref={avatarFileRef} type="file" accept="image/*" className="hidden"
+                onChange={(e) => { pickProfileImage(e.target.files?.[0], "avatar"); e.target.value = ""; }} />
+            </div>
+            {photo && (
+              <button type="button" disabled={!!imageBusy} onClick={() => setPhoto("")}
+                className="text-sm text-red-400 hover:underline disabled:opacity-50 pb-1">
+                アイコンを削除
+              </button>
+            )}
+          </div>
+          <p className="text-zinc-500 text-[13px] -mt-1 mb-4">
+            アイコンとバナーは中央で切り取って縮小されます。「保存」を押すと反映されます。
+          </p>
           <div className="space-y-4">
             <label className="block">
               <span className="text-zinc-500 text-sm">名前</span>
