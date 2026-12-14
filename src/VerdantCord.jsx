@@ -49,7 +49,12 @@ function authErrorJa(e) {
     "auth/unauthorized-domain": "このドメインは承認されていません。Firebaseの承認済みドメインを確認してください。",
     "auth/network-request-failed": "通信に失敗しました。接続を確認してください。",
     "auth/too-many-requests": "試行回数が多すぎます。少し待ってからお試しください。",
+    "auth/web-storage-unsupported": "このブラウザでは保存領域が使えません。SafariやChromeで直接開いてお試しください。",
+    "auth/missing-initial-state": "ブラウザの保存領域にアクセスできませんでした。SafariやChromeで直接開くか、メアド登録をお試しください。",
   };
+  if (/sessionStorage is inaccessible/i.test(e?.message || "")) {
+    return "ブラウザの保存領域にアクセスできませんでした。SafariやChromeで直接開いてお試しください。";
+  }
   return map[c] || `エラーが発生しました（${c || e?.message || "不明"}）。もう一度お試しください。`;
 }
 function Avatar({ name, photo, size = "w-9 h-9" }) {
